@@ -140,7 +140,7 @@ static void print_usage(const char *program_name) {
             "  --source-size <s> Number of source draws per query\n"
             "  --chunks <n>      Number of paired queries\n"
             "  --seed <n>        Unsigned 64-bit sample seed\n"
-            "  --results-file <path> New CSV with three measurements per algorithm in nanoseconds\n"
+            "  --results-file <path> New CSV with one measurement per algorithm in nanoseconds (after one warm-up)\n"
             "\n"
             "Other:\n"
             "  -t                Enable test mode: run each config once and check the result\n"

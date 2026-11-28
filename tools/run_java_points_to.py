@@ -11,13 +11,11 @@ import sys
 import tempfile
 from functools import partial
 from pathlib import Path
-from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/optimized"
 CONFIG = ROOT / "configs/java_experiment.csv"
-CUTOFFS = {"pilot": (150, 135), "upper": (298, 277), "lower": (474, 59)}
-TIME_COLUMNS = tuple(tuple(f"{algorithm}_ns_{i}" for i in range(1, 4)) for algorithm in ("cfl", "rsm"))
+CUTOFFS = {"pilot": (150, 135), "upper": (298, 277)}
 
 
 def read_config(path, columns):
@@ -104,37 +102,33 @@ def count_wins(path, size, queries):
             try:
                 if int(row["query"]) != count or len(row["sources"].split()) != size:
                     raise ValueError("wrong query ID or source count")
-                cfl, rsm = ([int(row[key]) for key in columns] for columns in TIME_COLUMNS)
-                if min(cfl + rsm) < 0:
+                cfl = int(row["cfl_ns_1"])
+                rsm = int(row["rsm_ns_1"])
+                if min(cfl, rsm) < 0:
                     raise ValueError("negative measurement")
             except (KeyError, TypeError, ValueError, AttributeError) as error:
                 raise ValueError(f"{path}: invalid row for query {count}: {error}") from error
-            wins += median(rsm) <= median(cfl)
+            wins += rsm <= cfl
     if count != queries:
         raise ValueError(f"{path}: expected {queries} paired queries, got {count}")
     return wins
 
 
-def find_interval(size_of_pool, measure):
+def find_upper(size_of_pool, measure):
     for size in range(10, size_of_pool + 1, 10):
-        if measure("pilot", size):
+        pilot_wins = measure("pilot", size)
+        if pilot_wins >= CUTOFFS["pilot"][1]:
             break
     else:
-        return "no_pilot_upper", None, None
+        return "no_pilot_upper", None
 
-    for upper in range(size, size_of_pool + 1, 3):
-        if measure("upper", upper):
-            break
-    else:
-        return "no_confirmed_upper", None, None
-
-    size = max(1, upper - 10)
-    while True:
-        if measure("lower", size):
-            return "confirmed", size + 1, upper
-        if size == 1:
-            return "upper_only", None, upper
-        size = max(1, size - 3)
+    min_wins = CUTOFFS["upper"][1]
+    if measure("upper", size, pilot_wins=pilot_wins) >= min_wins:
+        return "confirmed", size
+    for upper in range(size + 10, size_of_pool + 1, 10):
+        if measure("upper", upper) >= min_wins:
+            return "confirmed", upper
+    return "no_confirmed_upper", None
 
 
 def paired(args):
@@ -143,11 +137,8 @@ def paired(args):
     pools = [(row, pool_size(ROOT / row[3])) for row in read_config(config, 4)]
     stage = Path(tempfile.mkdtemp(prefix="paired.", dir=args.directory))
     print(f"Run directory: {stage}", flush=True)
-    cutoffs = {
-        phase: {"queries": queries, "min_losses" if phase == "lower" else "min_wins": cutoff}
-        for phase, (queries, cutoff) in CUTOFFS.items()
-    }
-    settings = {"seed": args.seed, "pools": str(config), "cutoffs": cutoffs}
+    cutoffs = {phase: {"queries": queries, "min_wins": cutoff} for phase, (queries, cutoff) in CUTOFFS.items()}
+    settings = {"seed": args.seed, "pools": str(config), "cutoffs": cutoffs, "reuse_pilot_for_upper": True}
     (stage / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
 
     with (
@@ -157,14 +148,29 @@ def paired(args):
         points_writer = csv.writer(points)
         intervals_writer = csv.writer(intervals)
         points_writer.writerow(
-            ("graph", "cnf", "phase", "source_size", "queries", "seed", "rsm_wins", "status", "raw_csv")
+            (
+                "graph",
+                "cnf",
+                "phase",
+                "source_size",
+                "queries",
+                "seed",
+                "rsm_wins",
+                "status",
+                "raw_csv",
+                "reused_queries",
+                "reused_rsm_wins",
+                "reused_raw_csv",
+            )
         )
-        intervals_writer.writerow(("graph", "cnf", "status", "lower", "upper"))
+        intervals_writer.writerow(("graph", "cnf", "status", "upper"))
         points.flush()
         intervals.flush()
 
-        def measure(row, graph_dir, phase, size):
+        def measure(row, graph_dir, phase, size, *, pilot_wins=None):
             queries, cutoff = CUTOFFS[phase]
+            reused_queries = CUTOFFS["pilot"][0] if pilot_wins is not None else 0
+            new_queries = queries - reused_queries
             seed = point_seed(args.seed, row, phase, size)
             raw = graph_dir / f"{phase}-{size}.csv"
             command(
@@ -177,29 +183,43 @@ def paired(args):
                     "--source-size",
                     size,
                     "--chunks",
-                    queries,
+                    new_queries,
                     "--seed",
                     seed,
                     "--results-file",
                     raw,
                 ],
             )
-            wins = count_wins(raw, size, queries)
-            passed = (queries - wins if phase == "lower" else wins) >= cutoff
-            status = "passed" if passed else "unresolved"
-            points_writer.writerow((*row[:2], phase, size, queries, seed, wins, status, raw.relative_to(stage)))
+            wins = count_wins(raw, size, new_queries) + (pilot_wins or 0)
+            status = "passed" if wins >= cutoff else "unresolved"
+            reused_raw = (graph_dir / f"pilot-{size}.csv").relative_to(stage) if reused_queries else ""
+            points_writer.writerow(
+                (
+                    *row[:2],
+                    phase,
+                    size,
+                    queries,
+                    seed,
+                    wins,
+                    status,
+                    raw.relative_to(stage),
+                    reused_queries,
+                    pilot_wins or 0,
+                    reused_raw,
+                )
+            )
             points.flush()
             print(f"{row[0]} {phase} s={size}: {wins}/{queries} RSM wins ({status})", flush=True)
-            return passed
+            return wins
 
         for i, (row, size) in enumerate(pools, start=1):
             graph_dir = stage / f"{i:02d}-{Path(row[0]).stem}"
             graph_dir.mkdir()
             write_csv(graph_dir / "graph.csv", [row])
-            status, lower, upper = find_interval(size, partial(measure, row, graph_dir))
-            intervals_writer.writerow((*row[:2], status, lower, upper))
+            status, upper = find_upper(size, partial(measure, row, graph_dir))
+            intervals_writer.writerow((*row[:2], status, upper))
             intervals.flush()
-    print(f"Intervals: {stage / 'intervals.csv'}")
+    print(f"Upper bounds: {stage / 'intervals.csv'}")
 
 
 def master_seed(text):

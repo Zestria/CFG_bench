@@ -8,8 +8,6 @@
 #include <string.h>
 #include <time.h>
 
-enum { ROUNDS = 3 };
-
 static bool parse_uint64(const char *text, uint64_t *value) {
     if (text == NULL || *text == '\0' || text[strspn(text, "0123456789")] != '\0') {
         return false;
@@ -91,29 +89,29 @@ static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, 
 }
 
 static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index *sources, size_t count,
-                                  uint64_t times[ROUNDS], GrB_Vector *reference) {
+                                  uint64_t *elapsed, GrB_Vector *reference) {
     GrB_Info status = adapter->set_sources(sources, count);
     if (status == GrB_SUCCESS) {
         status = measure_round(adapter, NULL, reference);
     }
-    for (size_t i = 0; i < ROUNDS && status == GrB_SUCCESS; i++) {
-        status = measure_round(adapter, &times[i], reference);
+    if (status == GrB_SUCCESS) {
+        status = measure_round(adapter, elapsed, reference);
     }
     return status;
 }
 
 static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const AdapterMethods *rsm,
                               const GrB_Index *samples, size_t source_size, size_t chunks) {
-    fputs("query,sources,cfl_ns_1,cfl_ns_2,cfl_ns_3,rsm_ns_1,rsm_ns_2,rsm_ns_3\n", output);
+    fputs("query,sources,cfl_ns_1,rsm_ns_1\n", output);
     for (size_t i = 0; i < chunks; i++) {
         const GrB_Index *sources = samples + i * source_size;
         GrB_Vector reference = NULL;
-        uint64_t times[2][ROUNDS];
-        GrB_Info status = measure_algorithm(cfl, sources, source_size, times[0], &reference);
+        uint64_t cfl_ns, rsm_ns;
+        GrB_Info status = measure_algorithm(cfl, sources, source_size, &cfl_ns, &reference);
         if (status != GrB_SUCCESS) {
             fprintf(stderr, "CFL_multsrc_adv failed at query %zu\n", i + 1);
         } else {
-            status = measure_algorithm(rsm, sources, source_size, times[1], &reference);
+            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, &reference);
             if (status != GrB_SUCCESS) {
                 fprintf(stderr, "CFL_CFPQ_RSM failed at query %zu\n", i + 1);
             }
@@ -127,13 +125,7 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
         for (size_t j = 1; j < source_size; j++) {
             fprintf(output, " %" PRIu64, (uint64_t)sources[j]);
         }
-        fputc('"', output);
-        for (size_t algorithm = 0; algorithm < 2; algorithm++) {
-            for (size_t round = 0; round < ROUNDS; round++) {
-                fprintf(output, ",%" PRIu64, times[algorithm][round]);
-            }
-        }
-        fputc('\n', output);
+        fprintf(output, "\",%" PRIu64 ",%" PRIu64 "\n", cfl_ns, rsm_ns);
         if (fflush(output) != 0 || ferror(output)) {
             perror("Writing experiment results");
             return GrB_PANIC;

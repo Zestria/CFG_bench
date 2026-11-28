@@ -1,0 +1,14 @@
+algo_name,algo_settings
+"Fast Matrix CFPQ",IncrementalAllPairsCFLReachabilityMatrix --rewrite-grammar
+"gigascale",gigascale
+"graspan",graspan
+"pearl",pearl
+"pocr",pocr
+"kotgll","kotgll"
+"Fast Matrix CFPQ (no increment)",NonIncrementalAllPairsCFLReachabilityMatrix --rewrite-grammar
+"Fast Matrix CFPQ (no block)",IncrementalAllPairsCFLReachabilityMatrix --disable-optimize-block-matrix --rewrite-grammar
+"Fast Matrix CFPQ (no grammar rewrite)",IncrementalAllPairsCFLReachabilityMatrix
+"Fast Matrix CFPQ (no lazy add)",IncrementalAllPairsCFLReachabilityMatrix --disable-lazy-add --rewrite-grammar
+"Fast Matrix CFPQ (no format)",IncrementalAllPairsCFLReachabilityMatrix --disable-optimize-format --rewrite-grammar
+"Fast Matrix CFPQ (no empty)",IncrementalAllPairsCFLReachabilityMatrix --disable-optimize-empty --rewrite-grammar
+"Matrix CFPQ",legacy_matrix

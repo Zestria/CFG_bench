@@ -1,0 +1,11 @@
+graph_path,grammar_path
+data/graphs/field_sensitive_alias/xz_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/nab_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/leela_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/x264_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/povray_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/cactus_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/parest_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/imagick_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/perlbench_field_sensitive_alias.g,data/grammars/vf.cnf
+data/graphs/field_sensitive_alias/omnetpp_field_sensitive_alias.g,data/grammars/vf.cnf

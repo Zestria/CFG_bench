@@ -1,0 +1,9 @@
+algo_name,algo_settings
+"Fast Matrix CFPQ",IncrementalAllPairsCFLReachabilityMatrix --rewrite-grammar
+"Fast Matrix CFPQ (no grammar rewrite)",IncrementalAllPairsCFLReachabilityMatrix
+"Matrix CFPQ",legacy_matrix
+"pearl",pearl
+"pocr",pocr
+"kotgll","kotgll"
+"gigascale",gigascale
+"graspan",graspan

@@ -1,0 +1,11 @@
+graph_path,grammar_path
+data/graphs/context_sensitive_data_flow/xz.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/nab.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/leela.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/x264.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/povray.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/cactus.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/parest.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/imagick.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/perlbench.g,data/grammars/aa.cnf
+data/graphs/context_sensitive_data_flow/omnetpp.g,data/grammars/aa.cnf

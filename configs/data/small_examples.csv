@@ -1,0 +1,6 @@
+graph_path,grammar_path
+data/graphs/c_alias_analysis/mm.g,data/grammars/c_alias.cnf
+data/graphs/java_points_to/eclipse.g,data/grammars/java_points_to.cnf
+data/graphs/rdf/go.g,data/grammars/nested_parentheses_subClassOf_type.cnf
+data/graphs/context_sensitive_data_flow/xz.g,data/grammars/aa.cnf
+data/graphs/field_sensitive_alias/xz_field_sensitive_alias.g,data/grammars/vf.cnf

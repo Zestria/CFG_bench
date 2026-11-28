@@ -1,0 +1,2 @@
+algo_name,algo_settings
+"Fast Matrix CFPQ",IncrementalAllPairsCFLReachabilityMatrix --rewrite-grammar

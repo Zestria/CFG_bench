@@ -218,8 +218,8 @@ GrB_Info adapter_CFL_adv_get_reachable_pairs(GrB_Index **sources, GrB_Index **de
     return GrB_SUCCESS;
 }
 
-GrB_Info adapter_CFL_adv_count_reachable(const GrB_Index *sources, size_t sources_count, size_t *result) {
-    if (result == NULL) {
+GrB_Info adapter_CFL_adv_reachable(const GrB_Index *sources, size_t sources_count, GrB_Vector *reachable) {
+    if (reachable == NULL) {
         return GrB_NULL_POINTER;
     }
 
@@ -228,29 +228,47 @@ GrB_Info adapter_CFL_adv_count_reachable(const GrB_Index *sources, size_t source
     }
 
     GrB_Vector src = NULL;
-    GrB_Vector reachable = NULL;
+    *reachable = NULL;
     TRY(GrB_Vector_new(&src, GrB_BOOL, state.graph_size));
-    TRY(GrB_Vector_new(&reachable, GrB_BOOL, state.graph_size));
 
+    GrB_Info status = GrB_SUCCESS;
     if (sources == NULL) {
-        TRY(GrB_Vector_assign_BOOL(src, NULL, NULL, true, GrB_ALL, state.graph_size, NULL));
+        status = GrB_Vector_assign_BOOL(src, NULL, NULL, true, GrB_ALL, state.graph_size, NULL);
     } else {
-        for (size_t i = 0; i < sources_count; i++) {
-            TRY(GrB_Vector_setElement_BOOL(src, true, sources[i]));
+        for (size_t i = 0; i < sources_count && status == GrB_SUCCESS; i++) {
+            status = GrB_Vector_setElement_BOOL(src, true, sources[i]);
         }
     }
-
+    if (status == GrB_SUCCESS) {
+        status = GrB_Vector_new(reachable, GrB_BOOL, state.graph_size);
+    }
     // reachable(v) = true <=> S(s, v) for some source s
-    TRY(GrB_vxm(reachable, NULL, NULL, GrB_LOR_LAND_SEMIRING_BOOL, src, state.outputs[0], NULL));
-
-    GrB_Index count = 0;
-    TRY(GrB_Vector_nvals(&count, reachable));
-    *result = count;
-
-    TRY(GrB_free(&src));
-    TRY(GrB_free(&reachable));
-    return GrB_SUCCESS;
+    if (status == GrB_SUCCESS) {
+        status = GrB_vxm(*reachable, NULL, NULL, GrB_LOR_LAND_SEMIRING_BOOL, src, state.outputs[0], NULL);
+    }
+    GrB_Vector_free(&src);
+    if (status != GrB_SUCCESS) {
+        GrB_Vector_free(reachable);
+    }
+    return status;
 }
+
+GrB_Info adapter_CFL_adv_count_reachable(const GrB_Index *sources, size_t sources_count, size_t *result) {
+    if (result == NULL) {
+        return GrB_NULL_POINTER;
+    }
+    GrB_Vector reachable = NULL;
+    TRY(adapter_CFL_adv_reachable(sources, sources_count, &reachable));
+    GrB_Index count = 0;
+    GrB_Info status = GrB_Vector_nvals(&count, reachable);
+    if (status == GrB_SUCCESS) {
+        *result = count;
+    }
+    GrB_Vector_free(&reachable);
+    return status;
+}
+
+static GrB_Info adapter_CFL_adv_wait_outputs(void) { return GrB_Matrix_wait(state.outputs[0], GrB_MATERIALIZE); }
 
 // free output matrices
 //
@@ -286,6 +304,7 @@ AdapterMethods adapter_CFL_adv_get_methods(void) {
                               .prepare = adapter_CFL_adv_prepare,
                               .cleanup = adapter_CFL_adv_cleanup,
                               .is_result_valid = adapter_CFL_adv_is_result_valid,
-                              .get_result = adapter_CFL_adv_get_result};
+                              .get_result = adapter_CFL_adv_get_result,
+                              .wait_outputs = adapter_CFL_adv_wait_outputs};
     return methods;
 }

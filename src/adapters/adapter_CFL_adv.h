@@ -19,6 +19,9 @@ AdapterMethods adapter_CFL_adv_get_methods(void);
  */
 GrB_Info adapter_CFL_adv_get_reachable_pairs(GrB_Index **sources, GrB_Index **destinations, GrB_Index *pair_count);
 
+// On success the caller owns the destination vector. NULL sources means all vertices.
+GrB_Info adapter_CFL_adv_reachable(const GrB_Index *sources, size_t sources_count, GrB_Vector *reachable);
+
 /**
  * Count vertices reachable from any of the given sources in the start-symbol
  * result matrix, the same result the multiple-source algorithms return.

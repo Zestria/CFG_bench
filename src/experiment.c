@@ -1,12 +1,19 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "experiment.h"
+#include "adapter_CFL_adv.h"
 #include "registry.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+enum {
+    ALL_PAIRS_QUERIES = 20,
+    ALL_PAIRS_LOSSES = 5,
+    ALL_PAIRS_FUTILITY_WINS = ALL_PAIRS_QUERIES - ALL_PAIRS_LOSSES + 1
+};
 
 static bool parse_uint64(const char *text, uint64_t *value) {
     if (text == NULL || *text == '\0' || text[strspn(text, "0123456789")] != '\0') {
@@ -37,9 +44,11 @@ static uint64_t random_index(uint64_t *seed, uint64_t bound) {
     }
 }
 
-static GrB_Info check_destinations(const AdapterMethods *adapter, GrB_Vector *reference) {
+static GrB_Info check_destinations(const AdapterMethods *adapter, GrB_Vector *reference,
+                                   const GrB_Index *all_pairs_sources, size_t count) {
     GrB_Vector actual = NULL;
-    GrB_Info status = adapter->take_destinations(&actual);
+    GrB_Info status = all_pairs_sources != NULL ? adapter_CFL_adv_reachable(all_pairs_sources, count, &actual)
+                                                : adapter->take_destinations(&actual);
     if (status == GrB_SUCCESS) {
         if (*reference == NULL) {
             *reference = actual;
@@ -57,7 +66,8 @@ static GrB_Info check_destinations(const AdapterMethods *adapter, GrB_Vector *re
     return status;
 }
 
-static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, GrB_Vector *reference) {
+static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, GrB_Vector *reference,
+                              const GrB_Index *all_pairs_sources, size_t count) {
     GrB_Info status = adapter->init_outputs();
     if (status != GrB_SUCCESS) {
         return status;
@@ -80,7 +90,7 @@ static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, 
         } else {
             uint64_t seconds = (uint64_t)(end.tv_sec - start.tv_sec);
             *elapsed = seconds * UINT64_C(1000000000) + (uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
-            status = check_destinations(adapter, reference);
+            status = check_destinations(adapter, reference, all_pairs_sources, count);
         }
     }
 
@@ -89,29 +99,30 @@ static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, 
 }
 
 static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index *sources, size_t count,
-                                  uint64_t *elapsed, GrB_Vector *reference) {
-    GrB_Info status = adapter->set_sources(sources, count);
+                                  uint64_t *elapsed, GrB_Vector *reference, bool all_pairs) {
+    GrB_Info status = all_pairs ? GrB_SUCCESS : adapter->set_sources(sources, count);
     if (status == GrB_SUCCESS) {
-        status = measure_round(adapter, NULL, reference);
+        status = measure_round(adapter, NULL, reference, NULL, 0);
     }
     if (status == GrB_SUCCESS) {
-        status = measure_round(adapter, elapsed, reference);
+        status = measure_round(adapter, elapsed, reference, all_pairs ? sources : NULL, count);
     }
     return status;
 }
 
 static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const AdapterMethods *rsm,
-                              const GrB_Index *samples, size_t source_size, size_t chunks) {
+                              const GrB_Index *samples, size_t source_size, size_t chunks, bool all_pairs) {
     fputs("query,sources,cfl_ns_1,rsm_ns_1\n", output);
+    size_t wins = 0;
     for (size_t i = 0; i < chunks; i++) {
         const GrB_Index *sources = samples + i * source_size;
         GrB_Vector reference = NULL;
         uint64_t cfl_ns, rsm_ns;
-        GrB_Info status = measure_algorithm(cfl, sources, source_size, &cfl_ns, &reference);
+        GrB_Info status = measure_algorithm(cfl, sources, source_size, &cfl_ns, &reference, all_pairs);
         if (status != GrB_SUCCESS) {
-            fprintf(stderr, "CFL_multsrc_adv failed at query %zu\n", i + 1);
+            fprintf(stderr, "%s failed at query %zu\n", all_pairs ? "CFL_adv" : "CFL_multsrc_adv", i + 1);
         } else {
-            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, &reference);
+            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, &reference, false);
             if (status != GrB_SUCCESS) {
                 fprintf(stderr, "CFL_CFPQ_RSM failed at query %zu\n", i + 1);
             }
@@ -130,20 +141,24 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
             perror("Writing experiment results");
             return GrB_PANIC;
         }
+        wins += rsm_ns < cfl_ns;
+        if (all_pairs && (i + 1 - wins == ALL_PAIRS_LOSSES || wins == ALL_PAIRS_FUTILITY_WINS)) {
+            break;
+        }
     }
     return GrB_SUCCESS;
 }
 
 // Takes ownership of parsed. The sample array is independent of the parsed pool.
 static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *samples, size_t source_size,
-                          size_t chunks) {
-    const AlgorithmEntry *cfl = registry_find("CFL_multsrc_adv");
+                          size_t chunks, bool all_pairs) {
+    const AlgorithmEntry *cfl = registry_find(all_pairs ? "CFL_adv" : "CFL_multsrc_adv");
     const AlgorithmEntry *rsm = registry_find("CFL_CFPQ_RSM");
     AdapterMethods cfl_adapter = cfl->get_methods();
     AdapterMethods rsm_adapter = rsm->get_methods();
     AlgorithmOptions cfl_options = {.optimizations = OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK,
-                                    .use_start_nodes = true};
-    AlgorithmOptions rsm_options = {.batch_terminal_transitions = true, .use_start_nodes = true};
+                                    .use_start_nodes = !all_pairs};
+    AlgorithmOptions rsm_options = {.batch_terminal_transitions = !all_pairs, .use_start_nodes = true};
 
     // GraphBLAS is initialized once for both adapters. Each prepares its own matrices.
     GrB_Info status = cfl_adapter.setup();
@@ -161,7 +176,7 @@ static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *sa
     free_parser_result(&parsed);
 
     if (status == GrB_SUCCESS) {
-        status = measure_pairs(output, &cfl_adapter, &rsm_adapter, samples, source_size, chunks);
+        status = measure_pairs(output, &cfl_adapter, &rsm_adapter, samples, source_size, chunks, all_pairs);
     }
     GrB_Info cfl_cleanup = cfl_adapter.cleanup();
     GrB_Info rsm_cleanup = rsm_adapter.cleanup();
@@ -182,6 +197,10 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
         source_size > INT32_MAX || chunks == 0 || chunks > SIZE_MAX / sizeof(GrB_Index) / source_size) {
         fprintf(stderr, "--experiment requires -c, --source-size, --chunks, --seed and --results-file\n"
                         "Source size and chunks must be positive and the sample array must fit in memory\n");
+        return EXIT_FAILURE;
+    }
+    if (args->all_pairs && chunks > ALL_PAIRS_QUERIES) {
+        fprintf(stderr, "--all-pairs supports at most %d queries per point\n", ALL_PAIRS_QUERIES);
         return EXIT_FAILURE;
     }
 
@@ -230,7 +249,7 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
         free_parser_result(&parsed);
         return EXIT_FAILURE;
     }
-    GrB_Info status = run_point(output, parsed, samples, (size_t)source_size, (size_t)chunks);
+    GrB_Info status = run_point(output, parsed, samples, (size_t)source_size, (size_t)chunks, args->all_pairs);
     free(samples);
     if (fclose(output) != 0) {
         perror(args->results_file);

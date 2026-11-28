@@ -99,6 +99,7 @@ enum {
     COMPUTE_RESULTS_OPTION = 1004,
     USE_RANDOM_PERCENT_OPTION = 1005,
     EXPERIMENT_OPTION,
+    EXPERIMENT_ALL_PAIRS_OPTION,
     EXPERIMENT_SOURCE_SIZE_OPTION,
     EXPERIMENT_CHUNKS_OPTION,
     EXPERIMENT_SEED_OPTION,
@@ -137,6 +138,7 @@ static void print_usage(const char *program_name) {
             "\n"
             "Paired experiment (one config row with an eligible pool in column four):\n"
             "  --experiment      Run CFL_multsrc_adv -efbl then CFL_CFPQ_RSM -b for each query\n"
+            "  --all-pairs       Pair CFL_adv -efbl with unbatched RSM; stop at 5 losses or 16 wins\n"
             "  --source-size <s> Number of source draws per query\n"
             "  --chunks <n>      Number of paired queries\n"
             "  --seed <n>        Unsigned 64-bit sample seed\n"
@@ -245,6 +247,7 @@ int main(int argc, char **argv) {
         {"compute-results", no_argument, 0, COMPUTE_RESULTS_OPTION},
         {"use-random-percent", required_argument, 0, USE_RANDOM_PERCENT_OPTION},
         {"experiment", no_argument, 0, EXPERIMENT_OPTION},
+        {"all-pairs", no_argument, 0, EXPERIMENT_ALL_PAIRS_OPTION},
         {"source-size", required_argument, 0, EXPERIMENT_SOURCE_SIZE_OPTION},
         {"chunks", required_argument, 0, EXPERIMENT_CHUNKS_OPTION},
         {"seed", required_argument, 0, EXPERIMENT_SEED_OPTION},
@@ -321,6 +324,9 @@ int main(int argc, char **argv) {
         case EXPERIMENT_OPTION:
             experiment = true;
             break;
+        case EXPERIMENT_ALL_PAIRS_OPTION:
+            experiment_args.all_pairs = true;
+            break;
         case EXPERIMENT_SOURCE_SIZE_OPTION:
             experiment_args.source_size = optarg;
             break;
@@ -348,8 +354,9 @@ int main(int argc, char **argv) {
         }
         return run_experiment(input_config, &experiment_args);
     }
-    if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file) {
-        fprintf(stderr, "--source-size, --chunks, --seed and --results-file require --experiment\n");
+    if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file ||
+        experiment_args.all_pairs) {
+        fprintf(stderr, "--all-pairs, --source-size, --chunks, --seed and --results-file require --experiment\n");
         return EXIT_FAILURE;
     }
 

@@ -7,7 +7,10 @@ typedef struct {
     const char *chunks;
     const char *seed;
     const char *results_file;
+    const char *cfl_median_twice_ns;
     bool all_pairs;
+    bool all_pairs_baseline;
+    bool batch_terminal_transitions;
 } ExperimentArgs;
 
 int run_experiment(char *config_path, const ExperimentArgs *args);

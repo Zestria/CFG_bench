@@ -100,6 +100,8 @@ enum {
     USE_RANDOM_PERCENT_OPTION = 1005,
     EXPERIMENT_OPTION,
     EXPERIMENT_ALL_PAIRS_OPTION,
+    EXPERIMENT_ALL_PAIRS_BASELINE_OPTION,
+    EXPERIMENT_CFL_MEDIAN_OPTION,
     EXPERIMENT_SOURCE_SIZE_OPTION,
     EXPERIMENT_CHUNKS_OPTION,
     EXPERIMENT_SEED_OPTION,
@@ -136,9 +138,12 @@ static void print_usage(const char *program_name) {
             "  -l                Enable lazy optimization\n"
             "  -b                Enable block optimization\n"
             "\n"
-            "Paired experiment (one config row with an eligible pool in column four):\n"
+            "Experiments (one config row; source queries need an eligible pool in column four):\n"
             "  --experiment      Run CFL_multsrc_adv -efbl then CFL_CFPQ_RSM -b for each query\n"
-            "  --all-pairs       Pair CFL_adv -efbl with unbatched RSM; stop at 5 losses or 16 wins\n"
+            "  --all-pairs       Time RSM against --cfl-median-twice-ns; stop at 5 losses or 16 wins\n"
+            "                    Add -b to batch RSM terminal transitions\n"
+            "  --all-pairs-baseline  Time CFL_adv -efbl ten times after one warm-up\n"
+            "  --cfl-median-twice-ns <n> Twice the median CFL time in nanoseconds\n"
             "  --source-size <s> Number of source draws per query\n"
             "  --chunks <n>      Number of paired queries\n"
             "  --seed <n>        Unsigned 64-bit sample seed\n"
@@ -248,6 +253,8 @@ int main(int argc, char **argv) {
         {"use-random-percent", required_argument, 0, USE_RANDOM_PERCENT_OPTION},
         {"experiment", no_argument, 0, EXPERIMENT_OPTION},
         {"all-pairs", no_argument, 0, EXPERIMENT_ALL_PAIRS_OPTION},
+        {"all-pairs-baseline", no_argument, 0, EXPERIMENT_ALL_PAIRS_BASELINE_OPTION},
+        {"cfl-median-twice-ns", required_argument, 0, EXPERIMENT_CFL_MEDIAN_OPTION},
         {"source-size", required_argument, 0, EXPERIMENT_SOURCE_SIZE_OPTION},
         {"chunks", required_argument, 0, EXPERIMENT_CHUNKS_OPTION},
         {"seed", required_argument, 0, EXPERIMENT_SEED_OPTION},
@@ -327,6 +334,12 @@ int main(int argc, char **argv) {
         case EXPERIMENT_ALL_PAIRS_OPTION:
             experiment_args.all_pairs = true;
             break;
+        case EXPERIMENT_ALL_PAIRS_BASELINE_OPTION:
+            experiment_args.all_pairs_baseline = true;
+            break;
+        case EXPERIMENT_CFL_MEDIAN_OPTION:
+            experiment_args.cfl_median_twice_ns = optarg;
+            break;
         case EXPERIMENT_SOURCE_SIZE_OPTION:
             experiment_args.source_size = optarg;
             break;
@@ -346,17 +359,19 @@ int main(int argc, char **argv) {
     }
 
     if (experiment) {
-        if (algo != NULL || optimizations != 0 || rounds_specified || is_hot_enabled || is_test ||
-            is_bench_parse_enabled || use_start_nodes || random_percent > 0 || compute_results || use_cfpq ||
+        int allowed_optimizations = experiment_args.all_pairs && !experiment_args.all_pairs_baseline ? OPT_BLOCK : 0;
+        if (algo != NULL || (optimizations & ~allowed_optimizations) != 0 || rounds_specified || is_hot_enabled ||
+            is_test || is_bench_parse_enabled || use_start_nodes || random_percent > 0 || compute_results || use_cfpq ||
             optind != argc) {
-            fprintf(stderr, "--experiment has fixed algorithms, optimizations and rounds; use its own options\n");
+            fprintf(stderr, "Use experiment options; -b is allowed only for --all-pairs source queries\n");
             return EXIT_FAILURE;
         }
+        experiment_args.batch_terminal_transitions = (optimizations & OPT_BLOCK) != 0;
         return run_experiment(input_config, &experiment_args);
     }
     if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file ||
-        experiment_args.all_pairs) {
-        fprintf(stderr, "--all-pairs, --source-size, --chunks, --seed and --results-file require --experiment\n");
+        experiment_args.all_pairs || experiment_args.all_pairs_baseline || experiment_args.cfl_median_twice_ns) {
+        fprintf(stderr, "Experiment options require --experiment\n");
         return EXIT_FAILURE;
     }
 

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/optimized"
 CONFIG = ROOT / "configs/java_experiment.csv"
 QUERIES = 20
+CFL_BASELINE_ROUNDS = 10
 MULTISOURCE_WINS = 15
 ALL_PAIRS_LOSSES = 5
 ALL_PAIRS_FUTILITY_WINS = QUERIES - ALL_PAIRS_LOSSES + 1
@@ -122,7 +123,27 @@ def point_seed(seed, row, mode, size):
     return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "big")
 
 
-def count_outcomes(path, size, *, all_pairs):
+def read_baseline(path):
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != CFL_BASELINE_ROUNDS:
+        raise ValueError(f"{path}: expected {CFL_BASELINE_ROUNDS} CFL baseline measurements, got {len(rows)}")
+    times = []
+    for i, row in enumerate(rows, start=1):
+        try:
+            elapsed = int(row["cfl_ns"])
+            if int(row["round"]) != i or elapsed < 0:
+                raise ValueError("wrong round or negative measurement")
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"{path}: invalid baseline row {i}: {error}") from error
+        times.append(elapsed)
+    times.sort()
+    middle = len(times) // 2
+    return times[middle - 1] + times[middle]
+
+
+def count_outcomes(path, size, *, baseline_twice_ns=None):
+    all_pairs = baseline_twice_ns is not None
     wins = 0
     losses = 0
     with path.open(newline="") as stream:
@@ -132,13 +153,15 @@ def count_outcomes(path, size, *, all_pairs):
             try:
                 if int(row["query"]) != count or len(row["sources"].split()) != size:
                     raise ValueError("wrong query ID or source count")
-                cfl = int(row["cfl_ns_1"])
+                cfl = int(row["cfl_median_twice_ns"] if all_pairs else row["cfl_ns_1"])
                 rsm = int(row["rsm_ns_1"])
                 if min(cfl, rsm) < 0:
                     raise ValueError("negative measurement")
+                if all_pairs and cfl != baseline_twice_ns:
+                    raise ValueError("CFL median differs from the graph baseline")
             except (KeyError, TypeError, ValueError, AttributeError) as error:
                 raise ValueError(f"{path}: invalid row for query {count}: {error}") from error
-            if rsm < cfl:
+            if (2 * rsm if all_pairs else rsm) < cfl:
                 wins += 1
             else:
                 losses += 1
@@ -209,6 +232,7 @@ def paired(args, *, all_pairs=False):
             grammar=grammar,
             min_losses=ALL_PAIRS_LOSSES,
             stop_at_wins=ALL_PAIRS_FUTILITY_WINS,
+            cfl_baseline_rounds=CFL_BASELINE_ROUNDS,
             starting_source_percent=50,
             source_percent_step=SOURCE_PERCENT_STEP,
         )
@@ -226,7 +250,7 @@ def paired(args, *, all_pairs=False):
         intervals_writer = csv.writer(intervals)
         points_writer.writerow(
             ("graph", "cnf", "source_size", "queries", "seed", "rsm_wins", "rsm_losses", "status", "raw_csv")
-            + (("source_percent", "eligible_count") if all_pairs else ())
+            + (("source_percent", "eligible_count", "cfl_median_twice_ns") if all_pairs else ())
         )
         intervals_writer.writerow(
             ("graph", "cnf", "status", "upper") + (("upper_percent", "eligible_count") if all_pairs else ())
@@ -234,7 +258,7 @@ def paired(args, *, all_pairs=False):
         points.flush()
         intervals.flush()
 
-        def measure(row, graph_dir, size, *, percent=None, eligible_count=None):
+        def measure(row, graph_dir, size, *, percent=None, eligible_count=None, baseline_twice_ns=None):
             seed = point_seed(args.seed, row, mode, size)
             raw = graph_dir / f"point-{size}.csv"
             argv = [
@@ -252,16 +276,18 @@ def paired(args, *, all_pairs=False):
                 raw,
             ]
             if all_pairs:
-                argv.append("--all-pairs")
+                argv.extend(("--all-pairs", "--cfl-median-twice-ns", baseline_twice_ns))
+                if Path(row[1]).stem == GRAMMARS["java_points_to"]:
+                    argv.append("-b")
             # Several percentages can round to the same source count on a small pool.
             if not raw.exists():
                 command(stage / "run.log", argv)
-            wins, losses = count_outcomes(raw, size, all_pairs=all_pairs)
+            wins, losses = count_outcomes(raw, size, baseline_twice_ns=baseline_twice_ns)
             passed = losses >= ALL_PAIRS_LOSSES if all_pairs else wins >= MULTISOURCE_WINS
             status = "passed" if passed else "unresolved"
             queries = wins + losses
             point = (*row[:2], size, queries, seed, wins, losses, status, raw.relative_to(stage))
-            points_writer.writerow(point + ((percent, eligible_count) if all_pairs else ()))
+            points_writer.writerow(point + ((percent, eligible_count, baseline_twice_ns) if all_pairs else ()))
             points.flush()
             label = f"s={size}" if percent is None else f"{percent}% (s={size}/{eligible_count})"
             print(f"{row[0]} {label}: {wins}/{queries} RSM wins ({status})", flush=True)
@@ -270,9 +296,31 @@ def paired(args, *, all_pairs=False):
         for i, (row, size) in enumerate(pools, start=1):
             graph_dir = stage / f"{i:02d}-{Path(row[0]).stem}"
             graph_dir.mkdir()
-            write_csv(graph_dir / "graph.csv", [row])
+            graph_config = graph_dir / "graph.csv"
+            write_csv(graph_config, [row])
             if all_pairs:
-                status, upper, percent = find_upper_percent(size, partial(measure, row, graph_dir, eligible_count=size))
+                baseline_twice_ns = None
+                if size:
+                    baseline = graph_dir / "cfl-baseline.csv"
+                    command(
+                        stage / "run.log",
+                        [
+                            BUILD / "cfg_bench",
+                            "-c",
+                            graph_config,
+                            "--experiment",
+                            "--all-pairs-baseline",
+                            "--results-file",
+                            baseline,
+                        ],
+                    )
+                    baseline_twice_ns = read_baseline(baseline)
+                    median_ns = f"{baseline_twice_ns // 2}{'.5' if baseline_twice_ns % 2 else ''}"
+                    print(f"{row[0]} CFL_adv baseline median: {median_ns} ns", flush=True)
+                measure_percent = partial(
+                    measure, row, graph_dir, eligible_count=size, baseline_twice_ns=baseline_twice_ns
+                )
+                status, upper, percent = find_upper_percent(size, measure_percent)
                 intervals_writer.writerow((*row[:2], status, upper, percent, size))
             else:
                 status, upper = find_upper(size, partial(measure, row, graph_dir))

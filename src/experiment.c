@@ -10,6 +10,7 @@
 
 enum {
     BASELINE_ROUNDS = 10,
+    COLD_BASELINE_ROUNDS = 5,
     ALL_PAIRS_QUERIES = 20,
     ALL_PAIRS_LOSSES = 5,
     ALL_PAIRS_FUTILITY_WINS = ALL_PAIRS_QUERIES - ALL_PAIRS_LOSSES + 1
@@ -98,9 +99,9 @@ static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, 
 }
 
 static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index *sources, size_t count,
-                                  uint64_t *elapsed, GrB_Vector *reference, bool check_warmup) {
+                                  uint64_t *elapsed, GrB_Vector *reference, bool warmup, bool check_warmup) {
     GrB_Info status = adapter->set_sources(sources, count);
-    if (status == GrB_SUCCESS) {
+    if (status == GrB_SUCCESS && warmup) {
         status = measure_round(adapter, NULL, check_warmup ? reference : NULL);
     }
     if (status == GrB_SUCCESS) {
@@ -111,7 +112,7 @@ static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index
 
 static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const AdapterMethods *rsm,
                               const GrB_Index *samples, size_t source_size, size_t chunks, uint64_t baseline_twice_ns,
-                              size_t stop_at_wins) {
+                              size_t stop_at_wins, bool cold) {
     bool all_pairs = cfl == NULL;
     size_t stop_at_losses = ALL_PAIRS_QUERIES - stop_at_wins + 1;
     fputs(all_pairs ? "query,sources,cfl_median_twice_ns,rsm_ns_1\n" : "query,sources,cfl_ns_1,rsm_ns_1\n", output);
@@ -123,10 +124,11 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
         uint64_t rsm_ns;
         GrB_Info status = GrB_SUCCESS;
         if (!all_pairs) {
-            status = measure_algorithm(cfl, sources, source_size, &cfl_time, &reference, false);
+            status = measure_algorithm(cfl, sources, source_size, &cfl_time, &reference, !cold, false);
         }
         if (status == GrB_SUCCESS) {
-            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, &reference, all_pairs);
+            GrB_Vector *destinations = all_pairs && cold ? NULL : &reference;
+            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, destinations, !cold, all_pairs);
         }
         GrB_Vector_free(&reference);
         if (status != GrB_SUCCESS) {
@@ -146,7 +148,7 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
         // For integer RSM times, less than the exact median is equivalent to less than its ceiling.
         uint64_t cfl_limit = all_pairs ? baseline_twice_ns / 2 + baseline_twice_ns % 2 : cfl_time;
         wins += rsm_ns < cfl_limit;
-        if (all_pairs && (i + 1 - wins == stop_at_losses || wins == stop_at_wins)) {
+        if (all_pairs && !cold && (i + 1 - wins == stop_at_losses || wins == stop_at_wins)) {
             break;
         }
     }
@@ -163,7 +165,8 @@ static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *sa
     AdapterMethods rsm_adapter = rsm->get_methods();
     AlgorithmOptions cfl_options = {.optimizations = OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK,
                                     .use_start_nodes = true};
-    AlgorithmOptions rsm_options = {.batch_terminal_transitions = !all_pairs || args->batch_terminal_transitions,
+    AlgorithmOptions rsm_options = {.batch_terminal_transitions =
+                                        args->batch_terminal_transitions || (!all_pairs && !args->cold),
                                     .use_start_nodes = true};
 
     // GraphBLAS is initialized once for both adapters. Each prepares its own matrices.
@@ -186,7 +189,7 @@ static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *sa
 
     if (status == GrB_SUCCESS) {
         status = measure_pairs(output, all_pairs ? NULL : &cfl_adapter, &rsm_adapter, samples, source_size, chunks,
-                               baseline_twice_ns, stop_at_wins);
+                               baseline_twice_ns, stop_at_wins, args->cold);
     }
     GrB_Info cfl_cleanup = all_pairs ? GrB_SUCCESS : cfl_adapter.cleanup();
     GrB_Info rsm_cleanup = rsm_adapter.cleanup();
@@ -201,7 +204,7 @@ static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *sa
 }
 
 // Takes ownership of parsed.
-static GrB_Info run_baseline(FILE *output, ParserResult parsed) {
+static GrB_Info run_baseline(FILE *output, ParserResult parsed, bool cold) {
     const AlgorithmEntry *cfl = registry_find("CFL_adv");
     AdapterMethods adapter = cfl->get_methods();
     AlgorithmOptions options = {.optimizations = OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK};
@@ -213,11 +216,12 @@ static GrB_Info run_baseline(FILE *output, ParserResult parsed) {
     }
     status = cfl->prepare(&adapter, &parsed, &options);
     free_parser_result(&parsed);
-    if (status == GrB_SUCCESS) {
+    if (status == GrB_SUCCESS && !cold) {
         status = measure_round(&adapter, NULL, NULL);
     }
     fputs("round,cfl_ns\n", output);
-    for (int i = 1; i <= BASELINE_ROUNDS && status == GrB_SUCCESS; i++) {
+    int rounds = cold ? COLD_BASELINE_ROUNDS : BASELINE_ROUNDS;
+    for (int i = 1; i <= rounds && status == GrB_SUCCESS; i++) {
         uint64_t elapsed;
         status = measure_round(&adapter, &elapsed, NULL);
         if (status == GrB_SUCCESS && fprintf(output, "%d,%" PRIu64 "\n", i, elapsed) < 0) {
@@ -260,7 +264,7 @@ static GrB_Index *sample_sources(const ParserResult *parsed, size_t source_size,
 
 int run_experiment(char *config_path, const ExperimentArgs *args) {
     if (config_path == NULL || args->results_file == NULL) {
-        fprintf(stderr, "--experiment requires -c and --results-file\n");
+        fprintf(stderr, "Experiments require -c and --results-file\n");
         return EXIT_FAILURE;
     }
     uint64_t source_size = 0, chunks = 0, seed = 0, baseline_twice_ns = 0;
@@ -285,6 +289,10 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
     }
     if (!args->all_pairs && (args->cfl_median_twice_ns != NULL || args->stop_at_wins != NULL)) {
         fprintf(stderr, "--cfl-median-twice-ns and --stop-at-wins require --all-pairs\n");
+        return EXIT_FAILURE;
+    }
+    if (args->cold && args->stop_at_wins != NULL) {
+        fprintf(stderr, "--cold-experiment measures the full batch of queries\n");
         return EXIT_FAILURE;
     }
     if (args->stop_at_wins != NULL &&
@@ -326,7 +334,7 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
         free_parser_result(&parsed);
         return EXIT_FAILURE;
     }
-    GrB_Info status = args->all_pairs_baseline ? run_baseline(output, parsed)
+    GrB_Info status = args->all_pairs_baseline ? run_baseline(output, parsed, args->cold)
                                                : run_point(output, parsed, samples, (size_t)source_size, (size_t)chunks,
                                                            args, baseline_twice_ns, (size_t)stop_at_wins);
     free(samples);

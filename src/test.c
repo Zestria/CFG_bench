@@ -99,6 +99,7 @@ enum {
     COMPUTE_RESULTS_OPTION = 1004,
     USE_RANDOM_PERCENT_OPTION = 1005,
     EXPERIMENT_OPTION,
+    COLD_EXPERIMENT_OPTION,
     EXPERIMENT_ALL_PAIRS_OPTION,
     EXPERIMENT_ALL_PAIRS_BASELINE_OPTION,
     EXPERIMENT_CFL_MEDIAN_OPTION,
@@ -141,6 +142,7 @@ static void print_usage(const char *program_name) {
             "\n"
             "Experiments (one config row; source queries need an eligible pool in column four):\n"
             "  --experiment      Run CFL_multsrc_adv -efbl then CFL_CFPQ_RSM -b for each query\n"
+            "  --cold-experiment Use five baseline measurements and full query batches without warm-up\n"
             "  --all-pairs       Time RSM against --cfl-median-twice-ns; stop at 5 losses or 16 wins\n"
             "                    Add -b to batch RSM terminal transitions\n"
             "  --all-pairs-baseline  Time CFL_adv -efbl ten times after one warm-up\n"
@@ -254,6 +256,7 @@ int main(int argc, char **argv) {
         {"compute-results", no_argument, 0, COMPUTE_RESULTS_OPTION},
         {"use-random-percent", required_argument, 0, USE_RANDOM_PERCENT_OPTION},
         {"experiment", no_argument, 0, EXPERIMENT_OPTION},
+        {"cold-experiment", no_argument, 0, COLD_EXPERIMENT_OPTION},
         {"all-pairs", no_argument, 0, EXPERIMENT_ALL_PAIRS_OPTION},
         {"all-pairs-baseline", no_argument, 0, EXPERIMENT_ALL_PAIRS_BASELINE_OPTION},
         {"cfl-median-twice-ns", required_argument, 0, EXPERIMENT_CFL_MEDIAN_OPTION},
@@ -334,6 +337,10 @@ int main(int argc, char **argv) {
         case EXPERIMENT_OPTION:
             experiment = true;
             break;
+        case COLD_EXPERIMENT_OPTION:
+            experiment = true;
+            experiment_args.cold = true;
+            break;
         case EXPERIMENT_ALL_PAIRS_OPTION:
             experiment_args.all_pairs = true;
             break;
@@ -365,11 +372,12 @@ int main(int argc, char **argv) {
     }
 
     if (experiment) {
-        int allowed_optimizations = experiment_args.all_pairs && !experiment_args.all_pairs_baseline ? OPT_BLOCK : 0;
+        bool can_batch = (experiment_args.all_pairs || experiment_args.cold) && !experiment_args.all_pairs_baseline;
+        int allowed_optimizations = can_batch ? OPT_BLOCK : 0;
         if (algo != NULL || (optimizations & ~allowed_optimizations) != 0 || rounds_specified || is_hot_enabled ||
             is_test || is_bench_parse_enabled || use_start_nodes || random_percent > 0 || compute_results || use_cfpq ||
             optind != argc) {
-            fprintf(stderr, "Use experiment options; -b is allowed only for --all-pairs source queries\n");
+            fprintf(stderr, "Use experiment options; -b is allowed for all-pairs or cold source queries\n");
             return EXIT_FAILURE;
         }
         experiment_args.batch_terminal_transitions = (optimizations & OPT_BLOCK) != 0;

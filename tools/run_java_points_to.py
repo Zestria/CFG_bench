@@ -23,6 +23,7 @@ ALL_PAIRS_FUTILITY_WINS = QUERIES - ALL_PAIRS_LOSSES + 1
 SOURCE_SIZE_STEP = 10
 SOURCE_PERCENT_STEP = 5
 LINEAR_START_SIZE = 100
+LINEAR_SIZE_MULTIPLIER = 10
 LINEAR_WINS = 15
 LINEAR_MODE = "vs-all-pairs-linear"
 LINEAR_GRAMMARS = ("c_alias", "aa", "vf", "rdf")
@@ -187,6 +188,15 @@ def find_upper(size_of_pool, measure, *, start=SOURCE_SIZE_STEP):
     return "no_confirmed_upper", None
 
 
+def find_upper_geometric(size_of_pool, measure):
+    size = LINEAR_START_SIZE
+    while size <= size_of_pool:
+        if measure(size):
+            return "confirmed", size
+        size *= LINEAR_SIZE_MULTIPLIER
+    return "no_confirmed_upper", None
+
+
 def find_upper_percent(size_of_pool, measure):
     if not size_of_pool:
         return "no_confirmed_upper", None, None
@@ -253,7 +263,11 @@ def paired(args, *, mode="paired"):
             source_percent_step=SOURCE_PERCENT_STEP,
         )
     elif linear:
-        settings.update(min_wins=LINEAR_WINS, starting_source_size=LINEAR_START_SIZE, source_size_step=SOURCE_SIZE_STEP)
+        settings.update(
+            min_wins=LINEAR_WINS,
+            starting_source_size=LINEAR_START_SIZE,
+            source_size_multiplier=LINEAR_SIZE_MULTIPLIER,
+        )
     else:
         settings.update(
             min_wins=MULTISOURCE_WINS, starting_source_size=SOURCE_SIZE_STEP, source_size_step=SOURCE_SIZE_STEP
@@ -355,7 +369,7 @@ def paired(args, *, mode="paired"):
                     measure, row, graph_dir, eligible_count=size, baseline_twice_ns=baseline_twice_ns
                 )
                 if linear:
-                    status, upper = find_upper(size, measure_point, start=LINEAR_START_SIZE)
+                    status, upper = find_upper_geometric(size, measure_point)
                     intervals_writer.writerow((*row[:2], status, upper, size))
                 else:
                     status, upper, percent = find_upper_percent(size, measure_point)

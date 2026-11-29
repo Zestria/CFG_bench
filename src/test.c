@@ -102,6 +102,7 @@ enum {
     EXPERIMENT_ALL_PAIRS_OPTION,
     EXPERIMENT_ALL_PAIRS_BASELINE_OPTION,
     EXPERIMENT_CFL_MEDIAN_OPTION,
+    EXPERIMENT_STOP_AT_WINS_OPTION,
     EXPERIMENT_SOURCE_SIZE_OPTION,
     EXPERIMENT_CHUNKS_OPTION,
     EXPERIMENT_SEED_OPTION,
@@ -144,6 +145,7 @@ static void print_usage(const char *program_name) {
             "                    Add -b to batch RSM terminal transitions\n"
             "  --all-pairs-baseline  Time CFL_adv -efbl ten times after one warm-up\n"
             "  --cfl-median-twice-ns <n> Twice the median CFL time in nanoseconds\n"
+            "  --stop-at-wins <n> Stop all-pairs queries when n wins are reached or become impossible in 20 queries\n"
             "  --source-size <s> Number of source draws per query\n"
             "  --chunks <n>      Number of paired queries\n"
             "  --seed <n>        Unsigned 64-bit sample seed\n"
@@ -255,6 +257,7 @@ int main(int argc, char **argv) {
         {"all-pairs", no_argument, 0, EXPERIMENT_ALL_PAIRS_OPTION},
         {"all-pairs-baseline", no_argument, 0, EXPERIMENT_ALL_PAIRS_BASELINE_OPTION},
         {"cfl-median-twice-ns", required_argument, 0, EXPERIMENT_CFL_MEDIAN_OPTION},
+        {"stop-at-wins", required_argument, 0, EXPERIMENT_STOP_AT_WINS_OPTION},
         {"source-size", required_argument, 0, EXPERIMENT_SOURCE_SIZE_OPTION},
         {"chunks", required_argument, 0, EXPERIMENT_CHUNKS_OPTION},
         {"seed", required_argument, 0, EXPERIMENT_SEED_OPTION},
@@ -340,6 +343,9 @@ int main(int argc, char **argv) {
         case EXPERIMENT_CFL_MEDIAN_OPTION:
             experiment_args.cfl_median_twice_ns = optarg;
             break;
+        case EXPERIMENT_STOP_AT_WINS_OPTION:
+            experiment_args.stop_at_wins = optarg;
+            break;
         case EXPERIMENT_SOURCE_SIZE_OPTION:
             experiment_args.source_size = optarg;
             break;
@@ -370,7 +376,8 @@ int main(int argc, char **argv) {
         return run_experiment(input_config, &experiment_args);
     }
     if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file ||
-        experiment_args.all_pairs || experiment_args.all_pairs_baseline || experiment_args.cfl_median_twice_ns) {
+        experiment_args.all_pairs || experiment_args.all_pairs_baseline || experiment_args.cfl_median_twice_ns ||
+        experiment_args.stop_at_wins) {
         fprintf(stderr, "Experiment options require --experiment\n");
         return EXIT_FAILURE;
     }

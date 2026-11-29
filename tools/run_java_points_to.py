@@ -22,6 +22,10 @@ ALL_PAIRS_LOSSES = 5
 ALL_PAIRS_FUTILITY_WINS = QUERIES - ALL_PAIRS_LOSSES + 1
 SOURCE_SIZE_STEP = 10
 SOURCE_PERCENT_STEP = 5
+LINEAR_START_SIZE = 100
+LINEAR_WINS = 15
+LINEAR_MODE = "vs-all-pairs-linear"
+LINEAR_GRAMMARS = ("c_alias", "aa", "vf", "rdf")
 GRAMMARS = {
     "java_points_to": "java_points_to",
     "c_alias": "c_alias",
@@ -43,12 +47,14 @@ def read_config(path, columns):
     return rows
 
 
-def select_grammar(rows, grammar, config):
-    if grammar is None:
+def select_grammar(rows, grammar, config, *, allowed_grammars=None):
+    requested = (grammar,) if grammar is not None else allowed_grammars
+    if requested is None:
         return rows
-    selected = [row for row in rows if Path(row[1]).stem == GRAMMARS[grammar]]
+    stems = {GRAMMARS[name] for name in requested}
+    selected = [row for row in rows if Path(row[1]).stem in stems]
     if not selected:
-        raise ValueError(f"{config}: no graphs for grammar {grammar}")
+        raise ValueError(f"{config}: no graphs for the requested grammars ({', '.join(requested)})")
     return selected
 
 
@@ -86,11 +92,11 @@ def pool_size(path):
     return size
 
 
-def prepare(args):
+def prepare(args, *, allowed_grammars=None):
     config = args.config
     if config is None:
         config = ROOT / f"configs/data/{args.grammar}.csv" if args.grammar else CONFIG
-    rows = select_grammar(read_config(config, 3), args.grammar, config)
+    rows = select_grammar(read_config(config, 3), args.grammar, config, allowed_grammars=allowed_grammars)
     names = [f"{Path(cnf).stem}_{Path(graph).stem}_start.result" for graph, cnf, _ in rows]
     if len(set(names)) != len(names):
         raise ValueError("Graph and grammar filenames produce duplicate candidate pool names")
@@ -142,13 +148,14 @@ def read_baseline(path):
     return times[middle - 1] + times[middle]
 
 
-def count_outcomes(path, size, *, baseline_twice_ns=None):
+def count_outcomes(path, size, *, baseline_twice_ns=None, stop_at_wins=ALL_PAIRS_FUTILITY_WINS):
     all_pairs = baseline_twice_ns is not None
+    stop_at_losses = QUERIES - stop_at_wins + 1
     wins = 0
     losses = 0
     with path.open(newline="") as stream:
         for count, row in enumerate(csv.DictReader(stream), start=1):
-            if count > QUERIES or (all_pairs and (wins == ALL_PAIRS_FUTILITY_WINS or losses == ALL_PAIRS_LOSSES)):
+            if count > QUERIES or (all_pairs and (wins == stop_at_wins or losses == stop_at_losses)):
                 raise ValueError(f"{path}: unexpected query after the stopping point")
             try:
                 if int(row["query"]) != count or len(row["sources"].split()) != size:
@@ -166,15 +173,15 @@ def count_outcomes(path, size, *, baseline_twice_ns=None):
             else:
                 losses += 1
     if all_pairs:
-        if wins != ALL_PAIRS_FUTILITY_WINS and losses != ALL_PAIRS_LOSSES:
-            raise ValueError(f"{path}: expected 5 losses or 16 wins, got {losses} losses and {wins} wins")
+        if wins != stop_at_wins and losses != stop_at_losses:
+            raise ValueError(f"{path}: expected {stop_at_losses} losses or {stop_at_wins} wins")
     elif wins + losses != QUERIES:
         raise ValueError(f"{path}: expected {QUERIES} paired queries, got {wins + losses}")
     return wins, losses
 
 
-def find_upper(size_of_pool, measure):
-    for size in range(SOURCE_SIZE_STEP, size_of_pool + 1, SOURCE_SIZE_STEP):
+def find_upper(size_of_pool, measure, *, start=SOURCE_SIZE_STEP):
+    for size in range(start, size_of_pool + 1, SOURCE_SIZE_STEP):
         if measure(size):
             return "confirmed", size
     return "no_confirmed_upper", None
@@ -201,24 +208,29 @@ def find_upper_percent(size_of_pool, measure):
     return "confirmed", max(1, size_of_pool * percent // 100), percent
 
 
-def vs_all_pairs(args):
+def vs_all_pairs(args, *, mode="vs-all-pairs"):
+    allowed_grammars = LINEAR_GRAMMARS if mode == LINEAR_MODE else None
     pools = args.directory / "pools.csv"
     if not pools.exists():
         if args.config is None and args.grammar is None:
             raise ValueError(f"{pools} is missing. Use --grammar or --config to prepare eligible sources")
-        prepare(args)
+        prepare(args, allowed_grammars=allowed_grammars)
     elif args.config is not None:
         raise ValueError(f"{pools} already exists. Omit --config to reuse these pools or choose another directory")
-    paired(args, all_pairs=True)
+    paired(args, mode=mode)
 
 
-def paired(args, *, all_pairs=False):
+def paired(args, *, mode="paired"):
     csv.field_size_limit(sys.maxsize)
+    all_pairs = mode != "paired"
+    linear = mode == LINEAR_MODE
+    percent_search = all_pairs and not linear
+    stop_at_wins = LINEAR_WINS if linear else ALL_PAIRS_FUTILITY_WINS
     config = args.directory / "pools.csv"
     grammar = args.grammar if all_pairs else None
-    rows = select_grammar(read_config(config, 4), grammar, config)
+    allowed_grammars = LINEAR_GRAMMARS if linear else None
+    rows = select_grammar(read_config(config, 4), grammar, config, allowed_grammars=allowed_grammars)
     pools = [(row, pool_size(ROOT / row[3])) for row in rows]
-    mode = "vs-all-pairs" if all_pairs else "paired"
     stage = Path(tempfile.mkdtemp(prefix=f"{mode}.", dir=args.directory))
     print(f"Run directory: {stage}", flush=True)
     settings = {
@@ -230,12 +242,18 @@ def paired(args, *, all_pairs=False):
     if all_pairs:
         settings.update(
             grammar=grammar,
-            min_losses=ALL_PAIRS_LOSSES,
-            stop_at_wins=ALL_PAIRS_FUTILITY_WINS,
+            stop_at_wins=stop_at_wins,
+            stop_at_losses=QUERIES - stop_at_wins + 1,
             cfl_baseline_rounds=CFL_BASELINE_ROUNDS,
+        )
+    if percent_search:
+        settings.update(
+            min_losses=ALL_PAIRS_LOSSES,
             starting_source_percent=50,
             source_percent_step=SOURCE_PERCENT_STEP,
         )
+    elif linear:
+        settings.update(min_wins=LINEAR_WINS, starting_source_size=LINEAR_START_SIZE, source_size_step=SOURCE_SIZE_STEP)
     else:
         settings.update(
             min_wins=MULTISOURCE_WINS, starting_source_size=SOURCE_SIZE_STEP, source_size_step=SOURCE_SIZE_STEP
@@ -250,10 +268,13 @@ def paired(args, *, all_pairs=False):
         intervals_writer = csv.writer(intervals)
         points_writer.writerow(
             ("graph", "cnf", "source_size", "queries", "seed", "rsm_wins", "rsm_losses", "status", "raw_csv")
-            + (("source_percent", "eligible_count", "cfl_median_twice_ns") if all_pairs else ())
+            + (("source_percent",) if percent_search else ())
+            + (("eligible_count", "cfl_median_twice_ns") if all_pairs else ())
         )
         intervals_writer.writerow(
-            ("graph", "cnf", "status", "upper") + (("upper_percent", "eligible_count") if all_pairs else ())
+            ("graph", "cnf", "status", "upper")
+            + (("upper_percent",) if percent_search else ())
+            + (("eligible_count",) if all_pairs else ())
         )
         points.flush()
         intervals.flush()
@@ -277,28 +298,41 @@ def paired(args, *, all_pairs=False):
             ]
             if all_pairs:
                 argv.extend(("--all-pairs", "--cfl-median-twice-ns", baseline_twice_ns))
-                if Path(row[1]).stem == GRAMMARS["java_points_to"]:
+                if linear:
+                    argv.extend(("--stop-at-wins", stop_at_wins))
+                elif Path(row[1]).stem == GRAMMARS["java_points_to"]:
                     argv.append("-b")
             # Several percentages can round to the same source count on a small pool.
             if not raw.exists():
                 command(stage / "run.log", argv)
-            wins, losses = count_outcomes(raw, size, baseline_twice_ns=baseline_twice_ns)
-            passed = losses >= ALL_PAIRS_LOSSES if all_pairs else wins >= MULTISOURCE_WINS
-            status = "passed" if passed else "unresolved"
+            wins, losses = count_outcomes(raw, size, baseline_twice_ns=baseline_twice_ns, stop_at_wins=stop_at_wins)
+            if linear:
+                boundary = wins < stop_at_wins
+                status = "passed" if boundary else "continue"
+            else:
+                boundary = losses >= ALL_PAIRS_LOSSES if all_pairs else wins >= MULTISOURCE_WINS
+                status = "passed" if boundary else "unresolved"
             queries = wins + losses
             point = (*row[:2], size, queries, seed, wins, losses, status, raw.relative_to(stage))
-            points_writer.writerow(point + ((percent, eligible_count, baseline_twice_ns) if all_pairs else ()))
+            points_writer.writerow(
+                point
+                + ((percent,) if percent_search else ())
+                + ((eligible_count, baseline_twice_ns) if all_pairs else ())
+            )
             points.flush()
             label = f"s={size}" if percent is None else f"{percent}% (s={size}/{eligible_count})"
             print(f"{row[0]} {label}: {wins}/{queries} RSM wins ({status})", flush=True)
-            return passed
+            return boundary
 
         for i, (row, size) in enumerate(pools, start=1):
             graph_dir = stage / f"{i:02d}-{Path(row[0]).stem}"
             graph_dir.mkdir()
             graph_config = graph_dir / "graph.csv"
             write_csv(graph_config, [row])
-            if all_pairs:
+            if linear and size < LINEAR_START_SIZE:
+                intervals_writer.writerow((*row[:2], "insufficient_sources", None, size))
+                print(f"{row[0]} has only {size} eligible sources; need {LINEAR_START_SIZE}", flush=True)
+            elif all_pairs:
                 baseline_twice_ns = None
                 if size:
                     baseline = graph_dir / "cfl-baseline.csv"
@@ -317,11 +351,15 @@ def paired(args, *, all_pairs=False):
                     baseline_twice_ns = read_baseline(baseline)
                     median_ns = f"{baseline_twice_ns // 2}{'.5' if baseline_twice_ns % 2 else ''}"
                     print(f"{row[0]} CFL_adv baseline median: {median_ns} ns", flush=True)
-                measure_percent = partial(
+                measure_point = partial(
                     measure, row, graph_dir, eligible_count=size, baseline_twice_ns=baseline_twice_ns
                 )
-                status, upper, percent = find_upper_percent(size, measure_percent)
-                intervals_writer.writerow((*row[:2], status, upper, percent, size))
+                if linear:
+                    status, upper = find_upper(size, measure_point, start=LINEAR_START_SIZE)
+                    intervals_writer.writerow((*row[:2], status, upper, size))
+                else:
+                    status, upper, percent = find_upper_percent(size, measure_point)
+                    intervals_writer.writerow((*row[:2], status, upper, percent, size))
             else:
                 status, upper = find_upper(size, partial(measure, row, graph_dir))
                 intervals_writer.writerow((*row[:2], status, upper))
@@ -339,16 +377,22 @@ def master_seed(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="phase", required=True)
-    for name, action in (("prepare", prepare), ("paired", paired), ("vs-all-pairs", vs_all_pairs)):
+    for name, action in (
+        ("prepare", prepare),
+        ("paired", paired),
+        ("vs-all-pairs", vs_all_pairs),
+        (LINEAR_MODE, partial(vs_all_pairs, mode=LINEAR_MODE)),
+    ):
         subparser = commands.add_parser(name)
         subparser.set_defaults(action=action)
         subparser.add_argument("directory", type=lambda value: Path(value).resolve(), help="campaign directory")
-    for name in ("prepare", "vs-all-pairs"):
+    for name in ("prepare", "vs-all-pairs", LINEAR_MODE):
         commands.choices[name].add_argument("--config", type=lambda value: Path(value).resolve())
-        commands.choices[name].add_argument("--grammar", choices=GRAMMARS)
+        commands.choices[name].add_argument("--grammar", choices=LINEAR_GRAMMARS if name == LINEAR_MODE else GRAMMARS)
     commands.choices["prepare"].add_argument("--reuse-candidates", type=lambda value: Path(value).resolve())
-    commands.choices["vs-all-pairs"].set_defaults(reuse_candidates=None)
-    for name in ("paired", "vs-all-pairs"):
+    for name in ("vs-all-pairs", LINEAR_MODE):
+        commands.choices[name].set_defaults(reuse_candidates=None)
+    for name in ("paired", "vs-all-pairs", LINEAR_MODE):
         commands.choices[name].add_argument("--seed", type=master_seed, default=2026)
     args = parser.parse_args()
     try:

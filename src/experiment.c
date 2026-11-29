@@ -110,8 +110,10 @@ static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index
 }
 
 static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const AdapterMethods *rsm,
-                              const GrB_Index *samples, size_t source_size, size_t chunks, uint64_t baseline_twice_ns) {
+                              const GrB_Index *samples, size_t source_size, size_t chunks, uint64_t baseline_twice_ns,
+                              size_t stop_at_wins) {
     bool all_pairs = cfl == NULL;
+    size_t stop_at_losses = ALL_PAIRS_QUERIES - stop_at_wins + 1;
     fputs(all_pairs ? "query,sources,cfl_median_twice_ns,rsm_ns_1\n" : "query,sources,cfl_ns_1,rsm_ns_1\n", output);
     size_t wins = 0;
     for (size_t i = 0; i < chunks; i++) {
@@ -144,7 +146,7 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
         // For integer RSM times, less than the exact median is equivalent to less than its ceiling.
         uint64_t cfl_limit = all_pairs ? baseline_twice_ns / 2 + baseline_twice_ns % 2 : cfl_time;
         wins += rsm_ns < cfl_limit;
-        if (all_pairs && (i + 1 - wins == ALL_PAIRS_LOSSES || wins == ALL_PAIRS_FUTILITY_WINS)) {
+        if (all_pairs && (i + 1 - wins == stop_at_losses || wins == stop_at_wins)) {
             break;
         }
     }
@@ -153,7 +155,7 @@ static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const Ada
 
 // Takes ownership of parsed. The sample array is independent of the parsed pool.
 static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *samples, size_t source_size,
-                          size_t chunks, const ExperimentArgs *args, uint64_t baseline_twice_ns) {
+                          size_t chunks, const ExperimentArgs *args, uint64_t baseline_twice_ns, size_t stop_at_wins) {
     bool all_pairs = args->all_pairs;
     const AlgorithmEntry *cfl = registry_find("CFL_multsrc_adv");
     const AlgorithmEntry *rsm = registry_find("CFL_CFPQ_RSM");
@@ -184,7 +186,7 @@ static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *sa
 
     if (status == GrB_SUCCESS) {
         status = measure_pairs(output, all_pairs ? NULL : &cfl_adapter, &rsm_adapter, samples, source_size, chunks,
-                               baseline_twice_ns);
+                               baseline_twice_ns, stop_at_wins);
     }
     GrB_Info cfl_cleanup = all_pairs ? GrB_SUCCESS : cfl_adapter.cleanup();
     GrB_Info rsm_cleanup = rsm_adapter.cleanup();
@@ -262,8 +264,10 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
         return EXIT_FAILURE;
     }
     uint64_t source_size = 0, chunks = 0, seed = 0, baseline_twice_ns = 0;
+    uint64_t stop_at_wins = ALL_PAIRS_FUTILITY_WINS;
     if (args->all_pairs_baseline) {
-        if (args->all_pairs || args->source_size || args->chunks || args->seed || args->cfl_median_twice_ns) {
+        if (args->all_pairs || args->source_size || args->chunks || args->seed || args->cfl_median_twice_ns ||
+            args->stop_at_wins) {
             fprintf(stderr, "--all-pairs-baseline uses only -c and --results-file\n");
             return EXIT_FAILURE;
         }
@@ -279,8 +283,13 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
                 ALL_PAIRS_QUERIES);
         return EXIT_FAILURE;
     }
-    if (!args->all_pairs && args->cfl_median_twice_ns != NULL) {
-        fprintf(stderr, "--cfl-median-twice-ns requires --all-pairs\n");
+    if (!args->all_pairs && (args->cfl_median_twice_ns != NULL || args->stop_at_wins != NULL)) {
+        fprintf(stderr, "--cfl-median-twice-ns and --stop-at-wins require --all-pairs\n");
+        return EXIT_FAILURE;
+    }
+    if (args->stop_at_wins != NULL &&
+        (!parse_uint64(args->stop_at_wins, &stop_at_wins) || stop_at_wins == 0 || stop_at_wins > ALL_PAIRS_QUERIES)) {
+        fprintf(stderr, "--stop-at-wins must be between 1 and %d\n", ALL_PAIRS_QUERIES);
         return EXIT_FAILURE;
     }
 
@@ -319,7 +328,7 @@ int run_experiment(char *config_path, const ExperimentArgs *args) {
     }
     GrB_Info status = args->all_pairs_baseline ? run_baseline(output, parsed)
                                                : run_point(output, parsed, samples, (size_t)source_size, (size_t)chunks,
-                                                           args, baseline_twice_ns);
+                                                           args, baseline_twice_ns, (size_t)stop_at_wins);
     free(samples);
     if (fclose(output) != 0) {
         perror(args->results_file);

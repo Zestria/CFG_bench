@@ -8,6 +8,7 @@ typedef struct {
     const char *seed;
     const char *results_file;
     const char *cfl_median_twice_ns;
+    const char *stop_at_wins;
     bool all_pairs;
     bool all_pairs_baseline;
     bool batch_terminal_transitions;

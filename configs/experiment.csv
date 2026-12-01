@@ -1,0 +1,15 @@
+data/graphs/java_points_to/lusearch.g,data/grammars/java_points_to.cnf,-1
+data/graphs/java_points_to/avrora.g,data/grammars/java_points_to.cnf,-1
+data/graphs/java_points_to/batik.g,data/grammars/java_points_to.cnf,-1
+data/graphs/context_sensitive_data_flow/nab.g,data/grammars/aa.cnf,-1
+data/graphs/context_sensitive_data_flow/leela.g,data/grammars/aa.cnf,-1
+data/graphs/context_sensitive_data_flow/cactus.g,data/grammars/aa.cnf,-1
+data/graphs/field_sensitive_alias/xz_field_sensitive_alias.g,data/grammars/vf.cnf,205164
+data/graphs/field_sensitive_alias/nab_field_sensitive_alias.g,data/grammars/vf.cnf,-1
+data/graphs/field_sensitive_alias/x264_field_sensitive_alias.g,data/grammars/vf.cnf,-1
+data/graphs/c_alias_analysis/init.g,data/grammars/c_alias.cnf,-1
+data/graphs/c_alias_analysis/mm.g,data/grammars/c_alias.cnf,-1
+data/graphs/c_alias_analysis/block.g,data/grammars/c_alias.cnf,-1
+data/graphs/rdf/eclass.g,data/grammars/nested_parentheses_subClassOf_type.cnf,-1
+data/graphs/rdf/go.g,data/grammars/nested_parentheses_subClassOf_type.cnf,-1
+data/graphs/rdf/go_hierarchy.g,data/grammars/nested_parentheses_subClassOf_type.cnf,-1

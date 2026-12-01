@@ -1,58 +1,32 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "experiment.h"
+#include "memory.h"
 #include "registry.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-enum {
-    BASELINE_ROUNDS = 10,
-    COLD_BASELINE_ROUNDS = 5,
-    ALL_PAIRS_QUERIES = 20,
-    ALL_PAIRS_LOSSES = 5,
-    ALL_PAIRS_FUTILITY_WINS = ALL_PAIRS_QUERIES - ALL_PAIRS_LOSSES + 1
-};
-
-static bool parse_uint64(const char *text, uint64_t *value) {
+static bool parse_uint(const char *text, uintmax_t *value) {
     if (text == NULL || *text == '\0' || text[strspn(text, "0123456789")] != '\0') {
         return false;
     }
     errno = 0;
-    uintmax_t number = strtoumax(text, NULL, 10);
-    if (errno != 0 || number > UINT64_MAX) {
-        return false;
-    }
-    *value = (uint64_t)number;
-    return true;
-}
-
-static uint64_t random_index(uint64_t *seed, uint64_t bound) {
-    // Reject the short first bin so each index has the same probability.
-    uint64_t threshold = -bound % bound;
-    for (;;) {
-        // SplitMix64 provides a reproducible 64-bit stream.
-        *seed += UINT64_C(0x9e3779b97f4a7c15);
-        uint64_t value = *seed;
-        value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
-        value ^= value >> 31;
-        if (value >= threshold) {
-            return value % bound;
-        }
-    }
+    *value = strtoumax(text, NULL, 10);
+    return errno == 0;
 }
 
 static GrB_Info check_destinations(const AdapterMethods *adapter, GrB_Vector *reference) {
     GrB_Vector actual = NULL;
     GrB_Info status = adapter->take_destinations(&actual);
+    if (status == GrB_SUCCESS && *reference == NULL) {
+        *reference = actual;
+        return GrB_SUCCESS;
+    }
     if (status == GrB_SUCCESS) {
-        if (*reference == NULL) {
-            *reference = actual;
-            return GrB_SUCCESS;
-        }
         bool equal = false;
         char msg[LAGRAPH_MSG_LEN];
         status = LAGraph_Vector_IsEqual(&equal, *reference, actual, msg);
@@ -65,279 +39,210 @@ static GrB_Info check_destinations(const AdapterMethods *adapter, GrB_Vector *re
     return status;
 }
 
-static GrB_Info measure_round(const AdapterMethods *adapter, uint64_t *elapsed, GrB_Vector *reference) {
+static GrB_Info measure_run(const AdapterMethods *adapter, uint64_t *elapsed, ssize_t *peak,
+                            GrB_Vector *reference) {
     GrB_Info status = adapter->init_outputs();
     if (status != GrB_SUCCESS) {
         return status;
     }
 
     struct timespec start, end;
-    if (elapsed != NULL && clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        perror("clock_gettime");
+    if (mem_peak_reset() != 0 || clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
         status = GrB_PANIC;
     } else {
         status = adapter->run();
+        if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
+            status = GrB_PANIC;
+        }
+    }
+    if (status == GrB_SUCCESS) {
+        *elapsed = (uint64_t)(end.tv_sec - start.tv_sec) * UINT64_C(1000000000)
+                   + (uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
+        *peak = mem_get_peak_kb();
+        if (*peak <= 0) {
+            fprintf(stderr, "Failed to read peak RSS\n");
+            status = GrB_PANIC;
+        }
     }
     if (status == GrB_SUCCESS) {
         status = adapter->wait_outputs();
     }
-    if (status == GrB_SUCCESS && elapsed != NULL) {
-        if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
-            perror("clock_gettime");
-            status = GrB_PANIC;
-        } else {
-            uint64_t seconds = (uint64_t)(end.tv_sec - start.tv_sec);
-            *elapsed = seconds * UINT64_C(1000000000) + (uint64_t)end.tv_nsec - (uint64_t)start.tv_nsec;
-        }
-    }
     if (status == GrB_SUCCESS && reference != NULL) {
         status = check_destinations(adapter, reference);
     }
-
     GrB_Info cleanup = adapter->free_outputs();
     return status == GrB_SUCCESS ? cleanup : status;
 }
 
-static GrB_Info measure_algorithm(const AdapterMethods *adapter, const GrB_Index *sources, size_t count,
-                                  uint64_t *elapsed, GrB_Vector *reference, bool warmup, bool check_warmup) {
-    GrB_Info status = adapter->set_sources(sources, count);
-    if (status == GrB_SUCCESS && warmup) {
-        status = measure_round(adapter, NULL, check_warmup ? reference : NULL);
-    }
-    if (status == GrB_SUCCESS) {
-        status = measure_round(adapter, elapsed, reference);
-    }
-    return status;
-}
-
-static GrB_Info measure_pairs(FILE *output, const AdapterMethods *cfl, const AdapterMethods *rsm,
-                              const GrB_Index *samples, size_t source_size, size_t chunks, uint64_t baseline_twice_ns,
-                              size_t stop_at_wins, bool cold) {
-    bool all_pairs = cfl == NULL;
-    size_t stop_at_losses = ALL_PAIRS_QUERIES - stop_at_wins + 1;
-    fputs(all_pairs ? "query,sources,cfl_median_twice_ns,rsm_ns_1\n" : "query,sources,cfl_ns_1,rsm_ns_1\n", output);
-    size_t wins = 0;
-    for (size_t i = 0; i < chunks; i++) {
-        const GrB_Index *sources = samples + i * source_size;
-        GrB_Vector reference = NULL;
-        uint64_t cfl_time = baseline_twice_ns;
-        uint64_t rsm_ns;
-        GrB_Info status = GrB_SUCCESS;
-        if (!all_pairs) {
-            status = measure_algorithm(cfl, sources, source_size, &cfl_time, &reference, !cold, false);
-        }
-        if (status == GrB_SUCCESS) {
-            GrB_Vector *destinations = all_pairs && cold ? NULL : &reference;
-            status = measure_algorithm(rsm, sources, source_size, &rsm_ns, destinations, !cold, all_pairs);
-        }
-        GrB_Vector_free(&reference);
-        if (status != GrB_SUCCESS) {
-            fprintf(stderr, "Experiment query %zu failed\n", i + 1);
-            return status;
-        }
-
-        fprintf(output, "%zu,\"%" PRIu64, i + 1, (uint64_t)sources[0]);
-        for (size_t j = 1; j < source_size; j++) {
-            fprintf(output, " %" PRIu64, (uint64_t)sources[j]);
-        }
-        fprintf(output, "\",%" PRIu64 ",%" PRIu64 "\n", cfl_time, rsm_ns);
-        if (fflush(output) != 0 || ferror(output)) {
-            perror("Writing experiment results");
-            return GrB_PANIC;
-        }
-        // For integer RSM times, less than the exact median is equivalent to less than its ceiling.
-        uint64_t cfl_limit = all_pairs ? baseline_twice_ns / 2 + baseline_twice_ns % 2 : cfl_time;
-        wins += rsm_ns < cfl_limit;
-        if (all_pairs && !cold && (i + 1 - wins == stop_at_losses || wins == stop_at_wins)) {
-            break;
-        }
-    }
-    return GrB_SUCCESS;
-}
-
-// Takes ownership of parsed. The sample array is independent of the parsed pool.
-static GrB_Info run_point(FILE *output, ParserResult parsed, const GrB_Index *samples, size_t source_size,
-                          size_t chunks, const ExperimentArgs *args, uint64_t baseline_twice_ns, size_t stop_at_wins) {
-    bool all_pairs = args->all_pairs;
-    const AlgorithmEntry *cfl = registry_find("CFL_multsrc_adv");
-    const AlgorithmEntry *rsm = registry_find("CFL_CFPQ_RSM");
-    AdapterMethods cfl_adapter = cfl->get_methods();
-    AdapterMethods rsm_adapter = rsm->get_methods();
-    AlgorithmOptions cfl_options = {.optimizations = OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK,
-                                    .use_start_nodes = true};
-    AlgorithmOptions rsm_options = {.batch_terminal_transitions =
-                                        args->batch_terminal_transitions || (!all_pairs && !args->cold),
-                                    .use_start_nodes = true};
-
-    // GraphBLAS is initialized once for both adapters. Each prepares its own matrices.
-    const AdapterMethods *initializer = all_pairs ? &rsm_adapter : &cfl_adapter;
-    GrB_Info status = initializer->setup();
-    if (status != GrB_SUCCESS) {
-        free_parser_result(&parsed);
-        return status;
-    }
-    ParserResult input = parsed;
-    input.start_nodes = NULL;
-    input.start_nodes_count = 0;
-    if (!all_pairs) {
-        status = cfl->prepare(&cfl_adapter, &input, &cfl_options);
-    }
-    if (status == GrB_SUCCESS) {
-        status = rsm->prepare(&rsm_adapter, &input, &rsm_options);
-    }
-    free_parser_result(&parsed);
-
-    if (status == GrB_SUCCESS) {
-        status = measure_pairs(output, all_pairs ? NULL : &cfl_adapter, &rsm_adapter, samples, source_size, chunks,
-                               baseline_twice_ns, stop_at_wins, args->cold);
-    }
-    GrB_Info cfl_cleanup = all_pairs ? GrB_SUCCESS : cfl_adapter.cleanup();
-    GrB_Info rsm_cleanup = rsm_adapter.cleanup();
-    GrB_Info teardown = initializer->teardown();
-    if (status != GrB_SUCCESS) {
-        return status;
-    }
-    if (cfl_cleanup != GrB_SUCCESS) {
-        return cfl_cleanup;
-    }
-    return rsm_cleanup == GrB_SUCCESS ? teardown : rsm_cleanup;
-}
-
-// Takes ownership of parsed.
-static GrB_Info run_baseline(FILE *output, ParserResult parsed, bool cold) {
-    const AlgorithmEntry *cfl = registry_find("CFL_adv");
-    AdapterMethods adapter = cfl->get_methods();
-    AlgorithmOptions options = {.optimizations = OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK};
-
-    GrB_Info status = adapter.setup();
-    if (status != GrB_SUCCESS) {
-        free_parser_result(&parsed);
-        return status;
-    }
-    status = cfl->prepare(&adapter, &parsed, &options);
-    free_parser_result(&parsed);
-    if (status == GrB_SUCCESS && !cold) {
-        status = measure_round(&adapter, NULL, NULL);
-    }
-    fputs("round,cfl_ns\n", output);
-    int rounds = cold ? COLD_BASELINE_ROUNDS : BASELINE_ROUNDS;
-    for (int i = 1; i <= rounds && status == GrB_SUCCESS; i++) {
-        uint64_t elapsed;
-        status = measure_round(&adapter, &elapsed, NULL);
-        if (status == GrB_SUCCESS && fprintf(output, "%d,%" PRIu64 "\n", i, elapsed) < 0) {
-            perror("Writing CFL baseline");
-            status = GrB_PANIC;
-        }
-    }
-    GrB_Info cleanup = adapter.cleanup();
-    GrB_Info teardown = adapter.teardown();
-    if (status != GrB_SUCCESS) {
-        return status;
-    }
-    return cleanup == GrB_SUCCESS ? teardown : cleanup;
-}
-
-static GrB_Index *sample_sources(const ParserResult *parsed, size_t source_size, size_t chunks, uint64_t seed) {
-    if (parsed->start_nodes_count == 0 || source_size > parsed->graph.node_count) {
-        fprintf(stderr, "Expected a nonempty pool and a source size no larger than the graph\n");
-        return NULL;
+static bool valid_pool(const ParserResult *parsed, size_t size) {
+    if (size > parsed->start_nodes_count || parsed->start_nodes_count > (uint64_t)RAND_MAX + 1) {
+        return false;
     }
     for (size_t i = 0; i < parsed->start_nodes_count; i++) {
         if (parsed->start_nodes[i] >= parsed->graph.node_count ||
             (i > 0 && parsed->start_nodes[i - 1] >= parsed->start_nodes[i])) {
-            fprintf(stderr, "Expected strictly increasing pool vertices within the graph\n");
-            return NULL;
+            return false;
         }
     }
+    return true;
+}
 
-    size_t sample_count = chunks * source_size;
-    GrB_Index *samples = malloc(sample_count * sizeof(*samples));
-    if (samples == NULL) {
-        perror("Allocating experiment sources");
-        return NULL;
+static void sample_sources(GrB_Index *sources, size_t size, const GrB_Index *pool, size_t pool_size,
+                           unsigned int *seed) {
+    uint64_t range = (uint64_t)RAND_MAX + 1;
+    uint64_t limit = range - range % pool_size;
+    for (size_t i = 0; i < size; i++) {
+        unsigned int draw;
+        do {
+            draw = (unsigned int)rand_r(seed);
+        } while (draw >= limit);
+        sources[i] = pool[draw % pool_size];
     }
-    for (size_t i = 0; i < sample_count; i++) {
-        samples[i] = parsed->start_nodes[random_index(&seed, parsed->start_nodes_count)];
+}
+
+static GrB_Info measure_queries(FILE *output, const AlgorithmEntry *const *algorithms,
+                               const AdapterMethods *adapters, size_t count, const GrB_Index *pool,
+                               size_t pool_size, GrB_Index *sources, size_t size, size_t queries, size_t repeats,
+                               unsigned int seed) {
+    fputs("query,algorithm,repeat,elapsed_ns,peak_rss_kib\n", output);
+    for (size_t q = 0; q < queries; q++) {
+        if (size != 0) {
+            sample_sources(sources, size, pool, pool_size, &seed);
+        }
+        GrB_Vector reference = NULL;
+        GrB_Info status = GrB_SUCCESS;
+        for (size_t a = 0; a < count && status == GrB_SUCCESS; a++) {
+            const AdapterMethods *adapter = &adapters[a];
+            if (size != 0) {
+                status = adapter->set_sources(sources, size);
+            }
+            for (size_t r = 0; r < repeats && status == GrB_SUCCESS; r++) {
+                uint64_t elapsed;
+                ssize_t peak;
+                status = measure_run(adapter, &elapsed, &peak, count == 2 && r + 1 == repeats ? &reference : NULL);
+                if (status == GrB_SUCCESS &&
+                    fprintf(output, "%zu,%s,%zu,%" PRIu64 ",%zd\n", q + 1, algorithms[a]->name, r + 1, elapsed, peak) < 0) {
+                    status = GrB_PANIC;
+                }
+            }
+        }
+        GrB_Vector_free(&reference);
+        if (status != GrB_SUCCESS) {
+            fprintf(stderr, "Experiment query %zu failed\n", q + 1);
+            return status;
+        }
     }
-    return samples;
+    return ferror(output) ? GrB_PANIC : GrB_SUCCESS;
 }
 
 int run_experiment(char *config_path, const ExperimentArgs *args) {
-    if (config_path == NULL || args->results_file == NULL) {
-        fprintf(stderr, "Experiments require -c and --results-file\n");
-        return EXIT_FAILURE;
-    }
-    uint64_t source_size = 0, chunks = 0, seed = 0, baseline_twice_ns = 0;
-    uint64_t stop_at_wins = ALL_PAIRS_FUTILITY_WINS;
-    if (args->all_pairs_baseline) {
-        if (args->all_pairs || args->source_size || args->chunks || args->seed || args->cfl_median_twice_ns ||
-            args->stop_at_wins) {
-            fprintf(stderr, "--all-pairs-baseline uses only -c and --results-file\n");
-            return EXIT_FAILURE;
-        }
-    } else if (!parse_uint64(args->source_size, &source_size) || !parse_uint64(args->chunks, &chunks) ||
-               !parse_uint64(args->seed, &seed) || source_size == 0 || source_size > INT32_MAX || chunks == 0 ||
-               chunks > SIZE_MAX / sizeof(GrB_Index) / source_size) {
-        fprintf(stderr, "Source experiments require --source-size, --chunks and --seed with a valid sample size\n");
-        return EXIT_FAILURE;
-    }
-    if (args->all_pairs &&
-        (!parse_uint64(args->cfl_median_twice_ns, &baseline_twice_ns) || chunks > ALL_PAIRS_QUERIES)) {
-        fprintf(stderr, "--all-pairs requires --cfl-median-twice-ns and at most %d queries per point\n",
-                ALL_PAIRS_QUERIES);
-        return EXIT_FAILURE;
-    }
-    if (!args->all_pairs && (args->cfl_median_twice_ns != NULL || args->stop_at_wins != NULL)) {
-        fprintf(stderr, "--cfl-median-twice-ns and --stop-at-wins require --all-pairs\n");
-        return EXIT_FAILURE;
-    }
-    if (args->cold && args->stop_at_wins != NULL) {
-        fprintf(stderr, "--cold-experiment measures the full batch of queries\n");
-        return EXIT_FAILURE;
-    }
-    if (args->stop_at_wins != NULL &&
-        (!parse_uint64(args->stop_at_wins, &stop_at_wins) || stop_at_wins == 0 || stop_at_wins > ALL_PAIRS_QUERIES)) {
-        fprintf(stderr, "--stop-at-wins must be between 1 and %d\n", ALL_PAIRS_QUERIES);
+    bool baseline = strcmp(args->mode, "baseline") == 0;
+    bool paired = strcmp(args->mode, "paired") == 0;
+    uintmax_t size = 0, queries = 1, seed = 0;
+    if (config_path == NULL || args->results_file == NULL ||
+        (!baseline && !paired && strcmp(args->mode, "rsm") != 0) ||
+        (baseline && (args->source_size || args->chunks || args->seed || args->batched)) ||
+        (!baseline && (!parse_uint(args->source_size, &size) || size == 0 || size > INT32_MAX ||
+                       size > SIZE_MAX / sizeof(GrB_Index) ||
+                       !parse_uint(args->chunks, &queries) || queries == 0 || queries > SIZE_MAX ||
+                       !parse_uint(args->seed, &seed) || seed > UINT_MAX))) {
+        fprintf(stderr, "Use --experiment baseline|paired|rsm with -c and --results-file. "
+                        "Source queries also need --source-size, --chunks and --seed.\n");
         return EXIT_FAILURE;
     }
 
+    size_t config_count;
     char *config_text;
-    size_t count;
-    config_row *configs = get_configs_from_file(config_path, &count, &config_text);
-    if (count != 1 || (!args->all_pairs_baseline && configs[0].start_nodes_path == NULL)) {
-        fprintf(stderr,
-                "--experiment requires one config row, with an eligible pool in column four for source queries\n");
+    config_row *configs = get_configs_from_file(config_path, &config_count, &config_text);
+    if (config_count != 1 || (!baseline && configs[0].start_nodes_path == NULL)) {
+        fprintf(stderr, "Expected one config row with a pool in column four for source queries\n");
         free(configs);
         free(config_text);
         return EXIT_FAILURE;
     }
-    if (args->all_pairs_baseline) {
+    if (baseline) {
         configs[0].start_nodes_path = NULL;
     }
     ParserResult parsed = parser(configs[0], false);
     free(configs);
     free(config_text);
 
-    GrB_Index *samples = NULL;
-    if (!args->all_pairs_baseline) {
-        samples = sample_sources(&parsed, (size_t)source_size, (size_t)chunks, seed);
-        if (samples == NULL) {
-            free_parser_result(&parsed);
-            return EXIT_FAILURE;
-        }
-    }
-
-    FILE *output = fopen(args->results_file, "wx");
-    if (output == NULL) {
-        perror(args->results_file);
-        free(samples);
+    if (!baseline && !valid_pool(&parsed, size)) {
+        fprintf(stderr, "Expected an ordered pool of valid vertices within the rand_r range and at least source-size entries\n");
         free_parser_result(&parsed);
         return EXIT_FAILURE;
     }
-    GrB_Info status = args->all_pairs_baseline ? run_baseline(output, parsed, args->cold)
-                                               : run_point(output, parsed, samples, (size_t)source_size, (size_t)chunks,
-                                                           args, baseline_twice_ns, (size_t)stop_at_wins);
-    free(samples);
+    GrB_Index *sources = baseline ? NULL : malloc(size * sizeof(*sources));
+    FILE *output = fopen(args->results_file, "wx");
+    if ((!baseline && sources == NULL) || output == NULL) {
+        fprintf(stderr, "Could not allocate experiment sources or open %s\n", args->results_file);
+        if (output != NULL) {
+            fclose(output);
+        }
+        free(sources);
+        free_parser_result(&parsed);
+        return EXIT_FAILURE;
+    }
+    setvbuf(output, NULL, _IOLBF, 0);
+
+    const AlgorithmEntry *algorithms[2];
+    const AlgorithmEntry *rsm = NULL;
+    size_t count = 0;
+    if (baseline) {
+        algorithms[count++] = registry_find("CFL_adv");
+    } else {
+        if (paired) {
+            algorithms[count++] = registry_find("CFL_multsrc_adv");
+        }
+        rsm = registry_find("CFL_CFPQ_RSM");
+        algorithms[count++] = rsm;
+    }
+
+    AdapterMethods adapters[2];
+    for (size_t i = 0; i < count; i++) {
+        adapters[i] = algorithms[i]->get_methods();
+    }
+
+    GrB_Index *pool = parsed.start_nodes;
+    size_t pool_size = parsed.start_nodes_count;
+    parsed.start_nodes = NULL;
+    parsed.start_nodes_count = 0;
+
+    GrB_Info status = adapters[0].setup();
+    bool initialized = status == GrB_SUCCESS;
+    size_t prepared = 0;
+    while (status == GrB_SUCCESS && prepared < count) {
+        bool is_rsm = algorithms[prepared] == rsm;
+        AlgorithmOptions options = {
+            .optimizations = is_rsm ? 0 : OPT_EMPTY | OPT_FORMAT | OPT_LAZY | OPT_BLOCK,
+            .use_start_nodes = !baseline,
+            .batch_terminal_transitions = is_rsm && args->batched,
+        };
+        status = algorithms[prepared]->prepare(&adapters[prepared], &parsed, &options);
+        if (status == GrB_SUCCESS) {
+            prepared++;
+        }
+    }
+    free_parser_result(&parsed);
+
+    if (status == GrB_SUCCESS) {
+        status = measure_queries(output, algorithms, adapters, count, pool, pool_size, sources, size,
+                                 queries, args->repeats, (unsigned int)seed);
+    }
+    free(pool);
+    free(sources);
+    while (prepared > 0) {
+        GrB_Info cleanup = adapters[--prepared].cleanup();
+        if (status == GrB_SUCCESS) {
+            status = cleanup;
+        }
+    }
+    if (initialized) {
+        GrB_Info teardown = adapters[0].teardown();
+        if (status == GrB_SUCCESS) {
+            status = teardown;
+        }
+    }
     if (fclose(output) != 0) {
         perror(args->results_file);
         return EXIT_FAILURE;

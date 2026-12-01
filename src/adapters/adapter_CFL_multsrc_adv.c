@@ -75,8 +75,6 @@ static GrB_Matrix *get_matrices_from_graph(Graph graph, size_t *map_base_indecie
 // initialize LAGraph\GraphBLAS
 static GrB_Info adapter_CFL_multsrc_adv_setup(void) {
     TRY(LAGr_Init(GrB_NONBLOCKING, malloc, NULL, NULL, free, state.msg));
-    // Avoid 32-bit offset overflow in hypersparse eWiseAdd on GraphBLAS 10.5.x.
-    TRY(GrB_set(GrB_GLOBAL, 64, GxB_OFFSET_INTEGER_HINT));
     return GrB_SUCCESS;
 }
 

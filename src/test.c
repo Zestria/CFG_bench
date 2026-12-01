@@ -99,11 +99,6 @@ enum {
     COMPUTE_RESULTS_OPTION = 1004,
     USE_RANDOM_PERCENT_OPTION = 1005,
     EXPERIMENT_OPTION,
-    COLD_EXPERIMENT_OPTION,
-    EXPERIMENT_ALL_PAIRS_OPTION,
-    EXPERIMENT_ALL_PAIRS_BASELINE_OPTION,
-    EXPERIMENT_CFL_MEDIAN_OPTION,
-    EXPERIMENT_STOP_AT_WINS_OPTION,
     EXPERIMENT_SOURCE_SIZE_OPTION,
     EXPERIMENT_CHUNKS_OPTION,
     EXPERIMENT_SEED_OPTION,
@@ -141,17 +136,12 @@ static void print_usage(const char *program_name) {
             "  -b                Enable block optimization\n"
             "\n"
             "Experiments (one config row; source queries need an eligible pool in column four):\n"
-            "  --experiment      Run CFL_multsrc_adv -efbl then CFL_CFPQ_RSM -b for each query\n"
-            "  --cold-experiment Use five baseline measurements and full query batches without warm-up\n"
-            "  --all-pairs       Time RSM against --cfl-median-twice-ns; stop at 5 losses or 16 wins\n"
-            "                    Add -b to batch RSM terminal transitions\n"
-            "  --all-pairs-baseline  Time CFL_adv -efbl ten times after one warm-up\n"
-            "  --cfl-median-twice-ns <n> Twice the median CFL time in nanoseconds\n"
-            "  --stop-at-wins <n> Stop all-pairs queries when n wins are reached or become impossible in 20 queries\n"
+            "  --experiment baseline|paired|rsm  Write raw measurements without warm-up\n"
             "  --source-size <s> Number of source draws per query\n"
-            "  --chunks <n>      Number of paired queries\n"
-            "  --seed <n>        Unsigned 64-bit sample seed\n"
-            "  --results-file <path> New CSV with one measurement per algorithm in nanoseconds (after one warm-up)\n"
+            "  --chunks <n>      Number of source queries\n"
+            "  --seed <n>        Seed for rand_r\n"
+            "  --results-file <path> New CSV with elapsed time and peak RSS\n"
+            "  -r <rounds>       Repeats per query (default for experiments: 1)\n"
             "\n"
             "Other:\n"
             "  -t                Enable test mode: run each config once and check the result\n"
@@ -243,7 +233,6 @@ int main(int argc, char **argv) {
     size_t rounds_count = 10;
     bool rounds_specified = false;
     bool use_cfpq = false;
-    bool experiment = false;
     ExperimentArgs experiment_args = {0};
 
     AdapterMethods adapter = {0};
@@ -255,12 +244,7 @@ int main(int argc, char **argv) {
         {"CFL-all-path-use-CFPQ-Core", no_argument, 0, CFL_ALL_PATH_USE_CFPQ},
         {"compute-results", no_argument, 0, COMPUTE_RESULTS_OPTION},
         {"use-random-percent", required_argument, 0, USE_RANDOM_PERCENT_OPTION},
-        {"experiment", no_argument, 0, EXPERIMENT_OPTION},
-        {"cold-experiment", no_argument, 0, COLD_EXPERIMENT_OPTION},
-        {"all-pairs", no_argument, 0, EXPERIMENT_ALL_PAIRS_OPTION},
-        {"all-pairs-baseline", no_argument, 0, EXPERIMENT_ALL_PAIRS_BASELINE_OPTION},
-        {"cfl-median-twice-ns", required_argument, 0, EXPERIMENT_CFL_MEDIAN_OPTION},
-        {"stop-at-wins", required_argument, 0, EXPERIMENT_STOP_AT_WINS_OPTION},
+        {"experiment", required_argument, 0, EXPERIMENT_OPTION},
         {"source-size", required_argument, 0, EXPERIMENT_SOURCE_SIZE_OPTION},
         {"chunks", required_argument, 0, EXPERIMENT_CHUNKS_OPTION},
         {"seed", required_argument, 0, EXPERIMENT_SEED_OPTION},
@@ -335,23 +319,7 @@ int main(int argc, char **argv) {
             use_cfpq = true;
             break;
         case EXPERIMENT_OPTION:
-            experiment = true;
-            break;
-        case COLD_EXPERIMENT_OPTION:
-            experiment = true;
-            experiment_args.cold = true;
-            break;
-        case EXPERIMENT_ALL_PAIRS_OPTION:
-            experiment_args.all_pairs = true;
-            break;
-        case EXPERIMENT_ALL_PAIRS_BASELINE_OPTION:
-            experiment_args.all_pairs_baseline = true;
-            break;
-        case EXPERIMENT_CFL_MEDIAN_OPTION:
-            experiment_args.cfl_median_twice_ns = optarg;
-            break;
-        case EXPERIMENT_STOP_AT_WINS_OPTION:
-            experiment_args.stop_at_wins = optarg;
+            experiment_args.mode = optarg;
             break;
         case EXPERIMENT_SOURCE_SIZE_OPTION:
             experiment_args.source_size = optarg;
@@ -371,21 +339,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (experiment) {
-        bool can_batch = (experiment_args.all_pairs || experiment_args.cold) && !experiment_args.all_pairs_baseline;
-        int allowed_optimizations = can_batch ? OPT_BLOCK : 0;
-        if (algo != NULL || (optimizations & ~allowed_optimizations) != 0 || rounds_specified || is_hot_enabled ||
-            is_test || is_bench_parse_enabled || use_start_nodes || random_percent > 0 || compute_results || use_cfpq ||
+    if (experiment_args.mode != NULL) {
+        if (algo != NULL || (optimizations & ~OPT_BLOCK) != 0 || is_hot_enabled || is_test ||
+            is_bench_parse_enabled || use_start_nodes || random_percent > 0 || compute_results || use_cfpq ||
             optind != argc) {
-            fprintf(stderr, "Use experiment options; -b is allowed for all-pairs or cold source queries\n");
+            fprintf(stderr, "Use experiment options; -b batches RSM terminal transitions\n");
             return EXIT_FAILURE;
         }
-        experiment_args.batch_terminal_transitions = (optimizations & OPT_BLOCK) != 0;
+        experiment_args.batched = (optimizations & OPT_BLOCK) != 0;
+        experiment_args.repeats = rounds_specified ? rounds_count : 1;
         return run_experiment(input_config, &experiment_args);
     }
-    if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file ||
-        experiment_args.all_pairs || experiment_args.all_pairs_baseline || experiment_args.cfl_median_twice_ns ||
-        experiment_args.stop_at_wins) {
+    if (experiment_args.source_size || experiment_args.chunks || experiment_args.seed || experiment_args.results_file) {
         fprintf(stderr, "Experiment options require --experiment\n");
         return EXIT_FAILURE;
     }

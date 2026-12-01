@@ -70,8 +70,6 @@ static GrB_Matrix *get_matrices_from_graph(Graph graph, size_t *map_base_indecie
 // initialize LAGraph\GraphBLAS
 static GrB_Info adapter_CFL_adv_setup(void) {
     TRY(LAGr_Init(GrB_NONBLOCKING, malloc, NULL, NULL, free, state.msg));
-    // Avoid 32-bit offset overflow in hypersparse eWiseAdd on GraphBLAS 10.5.x.
-    TRY(GrB_set(GrB_GLOBAL, 64, GxB_OFFSET_INTEGER_HINT));
     return GrB_SUCCESS;
 }
 
@@ -218,7 +216,7 @@ GrB_Info adapter_CFL_adv_get_reachable_pairs(GrB_Index **sources, GrB_Index **de
     return GrB_SUCCESS;
 }
 
-GrB_Info adapter_CFL_adv_reachable(const GrB_Index *sources, size_t sources_count, GrB_Vector *reachable) {
+static GrB_Info adapter_CFL_adv_reachable(const GrB_Index *sources, size_t sources_count, GrB_Vector *reachable) {
     if (reachable == NULL) {
         return GrB_NULL_POINTER;
     }

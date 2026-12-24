@@ -18,6 +18,7 @@ STAGES = {"search": 0, "repeat_lower": 1, "repeat_upper": 2}
 CFL_ADV = "CFL_adv"
 CFL_MULTSRC = "CFL_multsrc_adv"
 RSM = "CFL_CFPQ_RSM"
+GENERATOR = "rand_r-partial-fisher-yates-unique-v2"
 
 
 def command(log, argv):
@@ -34,8 +35,7 @@ def read_config(path):
     with path.open(newline="") as stream:
         rows = [row for row in csv.reader(stream) if row]
     if not rows or any(
-        len(row) not in (3, 4) or any(not field or any(c in field for c in ',\r\n"') for field in row)
-        for row in rows
+        len(row) not in (3, 4) or any(not field or any(c in field for c in ',\r\n"') for field in row) for row in rows
     ):
         raise ValueError(f"{path}: expected graph,grammar,expected_result[,pool] without a header")
     return rows
@@ -46,6 +46,27 @@ def point_seed(seed, graph, grammar, stage, size):
     value = int.from_bytes(hashlib.blake2b(data, digest_size=4).digest(), "big")
     # Distinct stage bits also separate lower and upper repeats at the same size.
     return (value & ~3) | STAGES[stage]
+
+
+def bounded_population(pool_size, source_size, limit):
+    """Return min(comb(pool_size, source_size), limit) without huge integers."""
+    if not 1 <= source_size <= pool_size:
+        raise ValueError("source size must be between one and the pool size")
+    population = 1
+    for i in range(1, min(source_size, pool_size - source_size) + 1):
+        population = population * (pool_size - i + 1) // i
+        if population >= limit:
+            return limit
+    return population
+
+
+def cochran_queries(pool_size, source_size):
+    # n0 = 384.16 = 9604/25 (95% confidence, 5% margin, p=0.5).
+    # At a population of one million or more, the rounded result is always 385.
+    population = bounded_population(pool_size, source_size, 1_000_000)
+    numerator = 9604 * population
+    denominator = 25 * population + 9579
+    return (numerator + denominator - 1) // denominator
 
 
 def elapsed_times(path):
@@ -87,9 +108,23 @@ def run_graph(row, directory, master_seed, libc, metadata, log):
             if batched:
                 argv.append("-b")
         metadata.writerow(
-            (graph, grammar, stage, mode, size, queries, repeats, size is not None and batched, seed,
-             "rand_r-reject-tail-v1" if size is not None else None, libc, pool, pool_sha256,
-             eligible, path.relative_to(directory.parent))
+            (
+                graph,
+                grammar,
+                stage,
+                mode,
+                size,
+                queries,
+                repeats,
+                size is not None and batched,
+                seed,
+                GENERATOR if size is not None else None,
+                libc,
+                pool,
+                pool_sha256,
+                eligible,
+                path.relative_to(directory.parent),
+            )
         )
         print(f"{graph} {path.stem}", flush=True)
         command(log, argv)
@@ -103,22 +138,24 @@ def run_graph(row, directory, master_seed, libc, metadata, log):
         return
 
     lower = upper = previous_pass = largest_pass = None
-    best_size, best_wins = 1, -1
+    best_size, best_wins, best_queries = 1, -1, 1
     size = 1
     while size <= eligible:
         paired = lower is None
-        times = elapsed_times(measure("search", "paired" if paired else "rsm", size, 20))
+        queries = bounded_population(eligible, size, 20)
+        threshold = (3 * queries + 3) // 4
+        times = elapsed_times(measure("search", "paired" if paired else "rsm", size, queries))
         rsm = times[RSM]
-        if len(rsm) != 20 or (paired and len(times[CFL_MULTSRC]) != 20):
-            raise ValueError(f"{graph}: expected 20 timings per algorithm at s={size}")
+        if len(rsm) != queries or (paired and len(times[CFL_MULTSRC]) != queries):
+            raise ValueError(f"{graph}: expected {queries} timings per algorithm at s={size}")
         if paired:
             wins = sum(a < b for a, b in zip(rsm, times[CFL_MULTSRC]))
-            if wins > best_wins:
-                best_size, best_wins = size, wins
-            if wins >= 15:
+            if wins * best_queries > best_wins * queries:
+                best_size, best_wins, best_queries = size, wins, queries
+            if wins >= threshold:
                 lower = size
 
-        passed = sum(2 * t < baseline_twice for t in rsm) >= 15
+        passed = sum(2 * t < baseline_twice for t in rsm) >= threshold
         if passed:
             largest_pass = size
         elif upper is None and previous_pass is not None:
@@ -128,8 +165,10 @@ def run_graph(row, directory, master_seed, libc, metadata, log):
             break
         size *= 10
 
-    measure("repeat_lower", "paired", lower or best_size, 385, 3)
-    measure("repeat_upper", "rsm", upper or largest_pass or 1, 385, 3)
+    lower_size = lower or best_size
+    upper_size = upper or largest_pass or 1
+    measure("repeat_lower", "paired", lower_size, cochran_queries(eligible, lower_size), 3)
+    measure("repeat_upper", "rsm", upper_size, cochran_queries(eligible, upper_size), 3)
 
 
 def main():
@@ -150,8 +189,23 @@ def main():
         ):
             metadata = csv.writer(manifest)
             metadata.writerow(
-                ("graph", "grammar", "stage", "mode", "source_size", "queries", "repeats", "rsm_batched", "seed",
-                 "generator", "libc", "pool", "pool_sha256", "pool_size", "raw_csv")
+                (
+                    "graph",
+                    "grammar",
+                    "stage",
+                    "mode",
+                    "source_size",
+                    "queries",
+                    "repeats",
+                    "rsm_batched",
+                    "seed",
+                    "generator",
+                    "libc",
+                    "pool",
+                    "pool_sha256",
+                    "pool_size",
+                    "raw_csv",
+                )
             )
             for index, row in enumerate(rows, 1):
                 directory = output / f"{index:02d}-{Path(row[0]).stem}"
